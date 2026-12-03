@@ -417,6 +417,35 @@ class Game:
             if not isinstance(identity, dict):
                 identity = {"match_id": None, "account": None, "source": "unknown"}
             bot_logger.log_match_end(result, self.last_logged_turn, duration_sec, identity=identity)
+            # Local, offline dataset (Settings -> Data Logging). Deliberately
+            # inside the same guard as the marker above: recording must never
+            # touch the restart path, and a disabled logger does no I/O.
+            try:
+                import analytics.data_log as data_log
+
+                if data_log.is_enabled():
+                    match_id = key[3:] if key and key.startswith("id:") else None
+                    controller = self.controller
+                    if not match_id and hasattr(controller, "last_match_id"):
+                        # The match end arrives after the client tore the match
+                        # down; the controller still knows which one it was.
+                        match_id = controller.last_match_id()
+                    data_log.record_match(
+                        match_id=match_id,
+                        account=getattr(controller, "_current_account_screen_name", None),
+                        mode=getattr(controller, "_game_mode", ""),
+                        deck=(controller.current_deck_label()
+                              if hasattr(controller, "current_deck_label") else ""),
+                        duration_sec=duration_sec,
+                        result=result,
+                        turns=self.last_logged_turn,
+                        safety_concede=(controller.safety_conceded_for(match_id)
+                                        if hasattr(controller, "safety_conceded_for") else False),
+                        opponent_cards=(controller.opponent_cards_seen()
+                                        if hasattr(controller, "opponent_cards_seen") else []),
+                    )
+            except Exception:
+                pass
             try:
                 from notifications import NotificationManager
                 NotificationManager.get_instance().notify_match_result(

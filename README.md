@@ -693,6 +693,47 @@ The advisor (`forge_advisor/`) is adapted from
 - **Per-Monitor DPI v2 & Window Snapping (`vision/window_locator.py`)**: Enables Windows Per-Monitor DPI Awareness v2 to eliminate coordinate drift across scaled monitors, with 16:9 window snapping support.
 - **Discord & Telegram Notifications (`notifications.py`)**: Non-blocking background dispatcher delivering live alerts for match results (victory/defeat with duration), rolling win-rate summaries every 10 games, completed daily quests, and account switches. Configurable in **Settings → Enhancements**.
 - **Starter Deck Duel Matcher (`AI/Utilities/StarterDeckMatcher.py`)**: Parses active daily quest color requirements and selects the optimal two-color Starter Deck to maximize quest progress, with optional JSON configuration override.
+- **Local Data Logging & Reports (`analytics/`)**: Optional, offline recording of two datasets plus an interactive HTML report. Off by default; see [Local Data Logging & Reports](#local-data-logging--reports).
+- **Stale Match-State Guard (`Controller/MTGAController/Controller.py`)**: A match state read from a `Player.log` that has not grown for five minutes is treated as unknown, so a phantom in-game state can no longer stall rotation, match timeouts and the round-complete check, and cached Arena geometry older than fifteen minutes is never reused.
+
+### Local Data Logging & Reports
+
+Two independent datasets are recorded to `runtime/analytics/` as JSON lines, and a
+report generator turns them into a single interactive HTML page. Everything is
+local: card names come from the bundled card database, the report embeds its own
+CSS/JS, and nothing contacts the network or a model.
+
+Enable either dataset in **Settings → Data Logging**:
+
+- **Match reports** (`matches.jsonl`) — one line per match: mode, your deck, the
+  opponent's colours (inferred from the cards actually seen, since Arena does not
+  publish their list), duration, result, turns, account and whether a safety
+  concession fired. Records join to the concede dataset by match id.
+- **Safety concede details** (`safety_concedes.jsonl`) — one line per claimed
+  concession, with the board at that moment: cards in hand, cards outside the hand
+  (graveyard and exile), both battlefields, both stacks, whether the top of the
+  library was revealed, and whether a target or choice prompt was pending.
+
+Each line is appended and flushed immediately, so the data survives both
+`runtime/logs/bot.log` being truncated on the next start and Arena's `Player.log`
+being recycled. Logging is off by default, a disabled dataset does no I/O, and a
+logging failure can never interrupt a match.
+
+Generate a report from the same window — **Settings → Data Logging → Matches /
+Concedes / Both** (with an optional date range), or from a terminal:
+
+```bash
+.venv/Scripts/python.exe -m analytics.report --all
+.venv/Scripts/python.exe -m analytics.report --days 7
+.venv/Scripts/python.exe -m analytics.report --since 2026-12-01 --until 2026-12-04 --dataset matches
+```
+
+The page carries KPI cards, matches per day, win rate by deck and by account, a
+**matchup matrix** (your deck against each opponent colour, switchable between win
+rate, average game length and safety-concede rate), a **game length** breakdown
+(overall, won vs lost, per deck), and a sortable concede table with expandable card
+lists. Every section filters live by date range, mode, account and deck. Reports
+are written to `runtime/analytics/reports/` and opened automatically.
 
 ## Architecture
 

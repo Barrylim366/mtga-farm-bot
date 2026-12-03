@@ -2025,6 +2025,32 @@ class ConfigManager:
                 return False
         return self.config.get("forge_engine_enabled") is True
 
+    # Settings -> Data Logging. Two independent datasets, off by default. The
+    # original single flag is still honoured as a fallback so an install that had
+    # logging on keeps logging both after the update.
+    def _data_logging_flag(self, key: str) -> bool:
+        if key in self.config:
+            return self.config.get(key) is True
+        return self.config.get("data_logging_enabled") is True
+
+    def get_data_logging_matches_enabled(self) -> bool:
+        return self._data_logging_flag("data_logging_matches_enabled")
+
+    def set_data_logging_matches_enabled(self, enabled: bool) -> None:
+        self.config["data_logging_matches_enabled"] = bool(enabled)
+        self._save_config()
+
+    def get_data_logging_safety_enabled(self) -> bool:
+        return self._data_logging_flag("data_logging_safety_enabled")
+
+    def set_data_logging_safety_enabled(self, enabled: bool) -> None:
+        self.config["data_logging_safety_enabled"] = bool(enabled)
+        self._save_config()
+
+    def get_data_logging_enabled(self) -> bool:
+        return (self.get_data_logging_matches_enabled()
+                or self.get_data_logging_safety_enabled())
+
     def set_forge_engine_enabled(self, enabled: bool) -> None:
         self.config["forge_engine_enabled"] = bool(enabled)
         self._save_config()
@@ -7325,6 +7351,12 @@ class SettingsWindow(tk.Toplevel):
             style_name="Secondary.TButton",
         )
         self._create_settings_canvas_button(
+            "datalog",
+            "Data Logging",
+            self._open_data_logging_window,
+            style_name="Secondary.TButton",
+        )
+        self._create_settings_canvas_button(
             "calibrate",
             "Calibrate",
             self._open_advanced_fallback_window,
@@ -7543,6 +7575,16 @@ class SettingsWindow(tk.Toplevel):
     def _open_bot_behavior_window(self):
         self._open_replacement_subwindow(
             lambda xy: BotBehaviorWindow(
+                self,
+                self._config_manager,
+                spawn_xy=xy,
+                on_close=self._restore_after_subwindow_close,
+            )
+        )
+
+    def _open_data_logging_window(self):
+        self._open_replacement_subwindow(
+            lambda xy: DataLoggingWindow(
                 self,
                 self._config_manager,
                 spawn_xy=xy,
@@ -8070,6 +8112,126 @@ class BotBehaviorWindow(_FireSubWindow):
         self._forge_enabled.set(self._store_forge_setting(True))
         self._refresh_toggle("forge")
         self._set_forge_status(self._forge_status_text())
+
+
+class DataLoggingWindow(_FireSubWindow):
+    """Settings -> Data Logging: two independent datasets, two exports.
+
+    Everything substantial lives in ``analytics/``: this window only flips the
+    config flags and runs the offline report. No network, no model, and nothing is
+    recorded until a dataset is switched on here.
+    """
+
+    _TITLE = "Data Logging"
+    _HEIGHT = 520
+
+    def _init_state(self) -> None:
+        self._matches = tk.BooleanVar(
+            value=bool(self._config_manager.get_data_logging_matches_enabled()))
+        self._safety = tk.BooleanVar(
+            value=bool(self._config_manager.get_data_logging_safety_enabled()))
+        self._from = tk.StringVar(value="")
+        self._to = tk.StringVar(value="")
+        self._status = tk.StringVar(value="")
+        self.protocol("WM_DELETE_WINDOW", self._close_data_logging_window)
+
+    def _build_ui(self) -> None:
+        c = self._theme
+        cv = self._canvas
+
+        def text(y, value, *, x=28, font=("Segoe UI", 9), width=380, fill=None):
+            item = cv.create_text(x, y, text=value, width=width, fill=fill or c["text"],
+                                  font=font, anchor="nw")
+            return cv.bbox(item)[3]
+
+        def panel(top, bottom):
+            self._create_panel(16, top, 428, bottom - top)
+            cv.tag_lower(cv.find_all()[-1])
+
+        # ---- recording: one toggle per dataset ---------------------------
+        top = 20
+        bottom = text(top + 12, "Recording", font=("Segoe UI", 13, "bold"))
+        matches_y = bottom + 10
+        self._create_toggle("dl_matches", matches_y, "Match reports", self._matches,
+                            self._toggle_matches)
+        bottom = text(matches_y + 28,
+                      "One line per match: mode, your deck and the opponent's, "
+                      "duration, result, whether a safety concede fired.", x=54)
+
+        safety_y = bottom + 12
+        self._create_toggle("dl_safety", safety_y, "Safety concede details", self._safety,
+                            self._toggle_safety)
+        bottom = text(safety_y + 28,
+                      "One line per claimed concession, with hand, outside-hand cards, "
+                      "both battlefields and both stacks at that moment.", x=54)
+        bottom = text(bottom + 8,
+                      "Written to runtime/analytics/ as JSON lines, flushed immediately. "
+                      "Nothing leaves this machine.", x=28, fill=c["text_muted"])
+        panel(top, bottom + 14)
+
+        # ---- report: one export per dataset ------------------------------
+        top = bottom + 28
+        bottom = text(top + 12, "Export", font=("Segoe UI", 13, "bold"))
+        bottom = text(bottom + 10, "From / to (YYYY-MM-DD, blank = everything)",
+                      font=("Segoe UI", 9))
+        row_y = bottom + 6
+        for variable, x in ((self._from, 30), (self._to, 152)):
+            entry = tk.Entry(self, textvariable=variable, width=14, bg=c["entry_bg"],
+                             fg=c["text"], insertbackground=c["text"], font=("Segoe UI", 10))
+            cv.create_window(x, row_y, anchor="nw", window=entry)
+
+        buttons_y = row_y + 40
+        for label, x, dataset in (("Matches", 30, "matches"),
+                                  ("Concedes", 140, "concedes"),
+                                  ("Both", 250, "both")):
+            cv.create_window(x, buttons_y, anchor="nw", window=tk.Button(
+                self, text=label, command=lambda d=dataset: self._export(d),
+                bg="#6E2A2A", fg="#F2F6FF", activebackground="#873333", relief=tk.FLAT,
+                font=("Segoe UI", 10, "bold"), padx=10, pady=4,
+            ))
+
+        status_y = buttons_y + 44
+        cv.create_text(28, status_y, textvariable=self._status, width=380, fill=c["text_muted"],
+                       font=("Segoe UI", 9), anchor="nw")
+        panel(top, status_y + 32)
+
+    # ---- behaviour -------------------------------------------------------
+    def _toggle_matches(self) -> None:
+        self._matches.set(not self._matches.get())
+        self._config_manager.set_data_logging_matches_enabled(self._matches.get())
+        self._refresh_toggle("dl_matches")
+
+    def _toggle_safety(self) -> None:
+        self._safety.set(not self._safety.get())
+        self._config_manager.set_data_logging_safety_enabled(self._safety.get())
+        self._refresh_toggle("dl_safety")
+
+    def _export(self, dataset: str) -> None:
+        from datetime import date as _date
+
+        try:
+            since = (_date.fromisoformat(self._from.get().strip())
+                     if self._from.get().strip() else None)
+            until = (_date.fromisoformat(self._to.get().strip())
+                     if self._to.get().strip() else None)
+        except ValueError:
+            self._status.set("Dates must be YYYY-MM-DD.")
+            return
+        try:
+            from analytics import report as analytics_report
+
+            path = analytics_report.write_report(since, until, dataset=dataset)
+        except Exception as exc:
+            self._status.set(f"Export failed: {exc}")
+            return
+        self._status.set(f"Written: {path}")
+        try:
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    def _close_data_logging_window(self) -> None:
+        self.destroy()
 
 
 class DeckSelectionWindow(_FireSubWindow):

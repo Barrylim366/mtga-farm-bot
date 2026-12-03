@@ -143,6 +143,17 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
     _MANUAL_LOGIN_SCREEN_TIMEOUT_SEC = 12.0
     _MANUAL_LOGIN_PROBE_DELAY_SEC = 1.5
     _STALL_CONCEDE_MAX_ATTEMPTS = 2
+    # A live match keeps writing GRE traffic to Player.log. If the file has not
+    # been touched for this long, a state read from it cannot support "a match is
+    # being played": on 2026-11-30 the last GameStateMessage kept the bot IN_GAME
+    # for six hours after the client went quiet, so it kept reusing a stale arena
+    # region (its window had moved to 584,183), never rotated and never finished.
+    # Reading such a state as UNKNOWN lets the existing queue/home recovery run.
+    STALE_STATE_SECONDS = 300.0
+    # Cached arena geometry is a convenience, never a fact. Refuse to act on it
+    # once it is this old and force a real re-acquire instead -- healthy play
+    # re-acquires constantly (measured maximum cache age on a good night: 141 s).
+    CACHED_REGION_MAX_AGE_SECONDS = 900.0
     _READY_TARGET_SUBMIT_MAX_ATTEMPTS = 3
     _TARGET_SUBMIT_LOCK_WAIT_SEC = 8.0
     _OPPONENT_BATTLEFIELD_SCAN_TIMEOUT = 4.0
@@ -236,7 +247,21 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         self.__concede_terminal_results = {}
         self.__concession_claimed = False
         self.__concession_claim_reason = None
+        # Match id that a safety concession was claimed in, so the match record
+        # can say whether the concede feature fired (data logging only).
+        self.__conceded_match_id = None
         self.__concession_claim_lock = threading.Lock()
+        # Data logging: the last match id ever seen. __live_match_id and
+        # __last_seen_match_id are both cleared when the bot leaves a match --
+        # which happens BEFORE on_match_end runs -- so a match record had no id
+        # to join its safety-concede record to. This one is never cleared by the
+        # match resets.
+        self.__last_known_match_id = None
+        # Data logging: opponent card ids seen this match, and whether the
+        # matches dataset is on (re-read once per match, not per message).
+        self.__opponent_cards_seen = set()
+        self.__opponent_cards_match_id = None
+        self.__opponent_tracking = False
         self.__concede_completed_event = threading.Event()
         self.__inactivity_timeout = 180  # 3 minutes in seconds
         self.__has_mulled_keep = False
@@ -1367,9 +1392,46 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
     def _get_state_from_log(self) -> BotState:
         state = self._state_tracker.get_state()
         if state != BotState.UNKNOWN:
+            if state == BotState.IN_GAME and self._state_is_stale():
+                self._note_stale_state()
+                return BotState.UNKNOWN
             return state
         tail = self._read_log_tail(self._log_path, max_bytes=250000)
-        return get_state_from_playerlog(tail)
+        derived = get_state_from_playerlog(tail)
+        if derived == BotState.IN_GAME and self._state_is_stale():
+            self._note_stale_state()
+            return BotState.UNKNOWN
+        return derived
+
+    def _note_stale_state(self) -> None:
+        """Say so, once a minute, when a phantom match is being ignored."""
+        now = time.time()
+        if (now - float(getattr(self, "_stale_state_logged_ts", 0.0))) < 60.0:
+            return
+        self._stale_state_logged_ts = now
+        age = self._playerlog_age_seconds()
+        bot_logger.log_info(
+            f"STALE_MATCH_STATE: Player.log has not grown for {age if age is not None else -1:.0f}s "
+            f"(threshold {self.STALE_STATE_SECONDS:.0f}s); treating the logged IN_GAME state as "
+            "UNKNOWN so queue/home recovery can run."
+        )
+
+    def _playerlog_age_seconds(self) -> float | None:
+        """Seconds since Player.log was last written, or None when unreadable."""
+        try:
+            return max(0.0, time.time() - os.path.getmtime(self._log_path))
+        except Exception:
+            return None
+
+    def _state_is_stale(self) -> bool:
+        """True when the log is too quiet for its last line to mean anything.
+
+        Only consulted for IN_GAME: a menu state read from an old tail is
+        harmless (navigation simply retries), but a phantom in-game state stops
+        rotation, match timeouts and the round-complete check all at once.
+        """
+        age = self._playerlog_age_seconds()
+        return age is not None and age >= self.STALE_STATE_SECONDS
 
     def _ensure_arena_region(self, force_reacquire: bool = False) -> tuple[int, int, int, int] | None:
         arena = None
@@ -1464,6 +1526,13 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         self._last_good_arena_region_ts = time.time()
 
     def _should_reuse_cached_arena_region(self) -> bool:
+        # Geometry that has not been re-confirmed for this long is not evidence
+        # of anything: force a real re-acquire so a moved/resized window is
+        # noticed instead of being scanned as empty board space.
+        if self._last_good_arena_region is not None:
+            cached_age = time.time() - float(self._last_good_arena_region_ts or 0.0)
+            if cached_age >= self.CACHED_REGION_MAX_AGE_SECONDS:
+                return False
         try:
             if self._get_state_from_log() == BotState.IN_GAME:
                 return True
@@ -11810,11 +11879,151 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
                 return False
             self.__concession_claimed = True
             self.__concession_claim_reason = reason
+            self.__conceded_match_id = self.__live_match_id
             self.__concede_completed_event.clear()
         self.__clear_stall_watchdog("concession claimed")
         self.__cancel_emergency_concede_timer("concession claimed")
+        # Local dataset: the board as it stood when the concession was claimed.
+        self._record_safety_concede(reason)
         bot_logger.log_info(f"CONCEDE_CLAIMED: reason={reason}")
         return True
+
+    # ---- local data logging (Settings -> Data Logging) --------------------
+    # These are read-only accessors used by analytics/data_log.py. They never
+    # change bot behaviour and never raise: logging must not affect a match.
+    def local_seat_id(self) -> int | None:
+        """The seat this client is playing, or None when not known yet."""
+        try:
+            seat = self.__system_seat_id
+            return int(seat) if seat is not None else None
+        except Exception:
+            return None
+
+    def pending_choice_prompt(self) -> bool:
+        """True while a "choose N" prompt is waiting for an answer."""
+        try:
+            return self.__pending_select_n is not None or bool(self.__select_n_in_progress)
+        except Exception:
+            return False
+
+    def current_deck_label(self) -> str:
+        """The deck the bot believes it is playing, for the data log."""
+        try:
+            if self._game_mode == "starter" and self._starter_selected_deck:
+                selection = self._starter_selected_deck
+                if isinstance(selection, (tuple, list)) and len(selection) >= 2:
+                    return str(selection[1])
+                return str(selection)
+            if self._historic_selected_deck:
+                account = (self._current_account_screen_name or "").strip().casefold()
+                value = self._historic_selected_deck.get(account)
+                if value:
+                    return str(value)
+                return str(next(iter(self._historic_selected_deck.values())))
+            return str(self._preferred_historic_deck or "")
+        except Exception:
+            return ""
+
+    def last_match_id(self) -> str | None:
+        """The match id most recently seen, even after its state was reset.
+
+        Match-end runs after the client has torn the match down, so the live id is
+        usually gone by then; without this fallback every recorded match had a
+        null id and could never be joined to its safety-concede record.
+        """
+        try:
+            return (self.__live_match_id or self.__last_seen_match_id
+                    or self.__last_known_match_id)
+        except Exception:
+            return None
+
+    def opponent_cards_seen(self) -> list[dict]:
+        """Card labels for the opponent's cards this client has actually seen.
+
+        Arena never sends the opponent's decklist, so the matches dataset labels
+        the opponent deck as *inferred* from these cards' colours. Collected
+        during the match by __note_opponent_cards.
+        """
+        try:
+            import analytics.data_log as data_log
+
+            return [data_log.card_label(grp) for grp in sorted(self.__opponent_cards_seen)][:40]
+        except Exception:
+            return []
+
+    def __note_opponent_cards(self) -> None:
+        """Remember opponent-owned card ids for the data log (best effort).
+
+        The dataset flag is re-read once per match, not per message: this runs on
+        the game-state path, which is frequent enough that a stat per message
+        would be waste.
+        """
+        try:
+            match_id = self.__live_match_id or self.__last_seen_match_id
+            if match_id != self.__opponent_cards_match_id:
+                self.__opponent_cards_seen = set()
+                self.__opponent_cards_match_id = match_id
+                try:
+                    import analytics.data_log as data_log
+
+                    self.__opponent_tracking = data_log.is_enabled(data_log.DATASET_MATCHES)
+                except Exception:
+                    self.__opponent_tracking = False
+            if not self.__opponent_tracking:
+                return
+            seat = self.local_seat_id()
+            if seat is None:
+                return
+            state = self.updated_game_state
+            opponent = None
+            for player in state.get_players() or []:
+                other = player.get("systemSeatNumber")
+                if other is not None and int(other) != seat:
+                    opponent = int(other)
+                    break
+            if opponent is None:
+                return
+            for obj in state.get_game_objects() or []:
+                owner = obj.get("ownerSeatId")
+                if owner is None:
+                    continue
+                if int(owner) != opponent:
+                    continue
+                grp = obj.get("grpId")
+                if grp is not None:
+                    self.__opponent_cards_seen.add(int(grp))
+        except Exception:
+            pass
+
+    def safety_conceded_for(self, match_id) -> bool:
+        """Whether a safety concession was claimed in the match that just ended."""
+        try:
+            if not match_id:
+                match_id = self.last_match_id()
+            return bool(match_id) and str(match_id) == str(self.__conceded_match_id or "")
+        except Exception:
+            return False
+
+    def _record_safety_concede(self, reason: str) -> None:
+        """Append one line to the local safety-concede dataset (no-op when off)."""
+        try:
+            import analytics.data_log as data_log
+
+            if not data_log.is_enabled():
+                return
+            data_log.record_safety_concede(
+                reason=reason,
+                match_id=self.last_match_id(),
+                account=self._current_account_screen_name,
+                mode=self._game_mode,
+                deck=self.current_deck_label(),
+                state=self.updated_game_state,
+                my_seat=self.local_seat_id(),
+                target_in_progress=self.should_defer_cast_for_target_selection(),
+                choice_on_stack=self.pending_choice_prompt(),
+            )
+        except Exception:
+            pass
 
     def should_defer_cast_for_target_selection(self, expected_match_id=None) -> bool:
         """Return true while a local target prompt still owns the UI."""
@@ -20877,6 +21086,11 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
             )
         if incoming_match_id and incoming_match_id != self.__retired_match_id:
             self.__last_seen_match_id = incoming_match_id
+            self.__last_known_match_id = incoming_match_id
+        # Data logging: collect the opponent's cards while the match is live.
+        # By match end the client has usually dropped that state, which is why the
+        # first recorded week showed an "unknown" opponent on every line.
+        self.__note_opponent_cards()
 
         outcome = self.__infer_match_won_from_raw_dict(raw_dict)
         if outcome is not None:
