@@ -55,6 +55,7 @@ class DataLogTest(unittest.TestCase):
         self.assertEqual(record["result"], "won")
         self.assertEqual(record["duration_sec"], 412.3)
         self.assertTrue(record["safety_concede"])
+        self.assertIsNone(record["on_play"])
         self.assertTrue(record["ts"])
 
     def test_records_append_and_survive_a_bad_line(self):

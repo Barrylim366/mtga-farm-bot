@@ -443,6 +443,8 @@ class Game:
                                         if hasattr(controller, "safety_conceded_for") else False),
                         opponent_cards=(controller.opponent_cards_seen()
                                         if hasattr(controller, "opponent_cards_seen") else []),
+                        on_play=(controller.on_play()
+                                 if hasattr(controller, "on_play") else None),
                     )
             except Exception:
                 pass

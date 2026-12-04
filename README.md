@@ -707,8 +707,10 @@ Enable either dataset in **Settings → Data Logging**:
 
 - **Match reports** (`matches.jsonl`) — one line per match: mode, your deck, the
   opponent's colours (inferred from the cards actually seen, since Arena does not
-  publish their list), duration, result, turns, account and whether a safety
-  concession fired. Records join to the concede dataset by match id.
+  publish their list), whether you were **on the play or the draw**, duration,
+  result, turns, account and whether a safety concession fired. On-the-play is
+  derived from who owns turn 1, and is left unknown for a match the bot joined
+  mid-game rather than guessed. Records join to the concede dataset by match id.
 - **Safety concede details** (`safety_concedes.jsonl`) — one line per claimed
   concession, with the board at that moment: cards in hand, cards outside the hand
   (graveyard and exile), both battlefields, both stacks, whether the top of the
@@ -731,8 +733,9 @@ Concedes / Both** (with an optional date range), or from a terminal:
 The page carries KPI cards, matches per day, win rate by deck and by account, a
 **matchup matrix** (your deck against each opponent colour, switchable between win
 rate, average game length and safety-concede rate), a **game length** breakdown
-(overall, won vs lost, per deck), and a sortable concede table with expandable card
-lists. Every section filters live by date range, mode, account and deck. Reports
+(overall, won vs lost, per deck), a **play versus draw** breakdown (volume, record,
+win rate and average length for each), and a sortable concede table with expandable
+card lists. Every section filters live by date range, mode, account and deck. Reports
 are written to `runtime/analytics/reports/` and opened automatically.
 
 ## Architecture

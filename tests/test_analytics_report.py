@@ -145,6 +145,21 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(lengths["by_result"]["lost"]["avg_min"], 10.0)
         self.assertEqual(lengths["by_deck"][0]["name"], "WB")
         self.assertEqual(lengths["by_deck"][0]["n"], 2)
+    def test_play_vs_draw_splits_and_keeps_unknown_separate(self):
+        records = [match(result="won"), match(result="lost"), match(result="won")]
+        records[0]["on_play"] = True
+        records[1]["on_play"] = True
+        records[2]["on_play"] = None
+        openings = report.summarise_openings(records)
+        self.assertEqual(openings["play"]["n"], 2)
+        self.assertEqual(openings["play"]["win_rate"], 50.0)
+        self.assertEqual(openings["draw"]["n"], 0)
+        self.assertEqual(openings["unknown"]["n"], 1)
+
+    def test_the_match_table_carries_the_opening_column(self):
+        _seed([match()])
+        html = report.build_report(dataset="matches")
+        self.assertIn("on_play:Opening", html)
 
 if __name__ == "__main__":
     unittest.main()

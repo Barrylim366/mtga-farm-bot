@@ -262,6 +262,9 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         self.__opponent_cards_seen = set()
         self.__opponent_cards_match_id = None
         self.__opponent_tracking = False
+        # Data logging: who took turn 1 (on the play) for this match.
+        self.__on_play = None
+        self.__on_play_match_id = None
         self.__concede_completed_event = threading.Event()
         self.__inactivity_timeout = 180  # 3 minutes in seconds
         self.__has_mulled_keep = False
@@ -11995,6 +11998,44 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         except Exception:
             pass
 
+    def on_play(self) -> bool | None:
+        """True when this client took turn 1 (on the play), False on the draw.
+
+        None when it cannot be known -- a match joined mid-game never shows turn 1,
+        and inventing an answer would poison the stats that care about it.
+        """
+        try:
+            return self.__on_play
+        except Exception:
+            return None
+
+    def __note_opening_turn(self) -> None:
+        """Derive on-the-play from who owns turn 1, once per match.
+
+        Arena publishes only ``activePlayer``; the player active on turn 1 is the
+        one on the play. Cheap enough for the log callback: it returns as soon as
+        the answer is known for the current match.
+        """
+        try:
+            match_id = self.__live_match_id or self.__last_seen_match_id
+            if match_id != self.__on_play_match_id:
+                self.__on_play = None
+                self.__on_play_match_id = match_id
+            if self.__on_play is not None:
+                return
+            seat = self.local_seat_id()
+            if seat is None:
+                return
+            info = self.updated_game_state.get_turn_info() or {}
+            if info.get("turnNumber") != 1:
+                return
+            active = info.get("activePlayer")
+            if active is None:
+                return
+            self.__on_play = int(active) == int(seat)
+        except Exception:
+            pass
+
     def safety_conceded_for(self, match_id) -> bool:
         """Whether a safety concession was claimed in the match that just ended."""
         try:
@@ -13117,6 +13158,8 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         # the signature. Repeated snapshots and retries leave that signature
         # unchanged; Arena-observed progress resets its 30-second window.
         self.__update_stall_watchdog()
+        # Data logging: once per match, note whether we were on the play.
+        self.__note_opening_turn()
 
     def _main_quests_completed_absolute(self) -> int | None:
         """Daily quests this account has completed RIGHT NOW (by bot or human),

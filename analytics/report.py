@@ -153,6 +153,27 @@ def summarise_lengths(records: list[dict]) -> dict:
     return {"by_result": by_result, "by_deck": by_deck}
 
 
+def summarise_openings(records: list[dict]) -> dict:
+    """On the play vs on the draw: volume, win rate and game length.
+
+    ``on_play`` is None for a match the bot joined mid-game (no turn 1 seen), and
+    those are reported separately rather than being folded into either side.
+    """
+    def stats(rows):
+        won = sum(1 for r in rows if r.get("result") == "won")
+        lost = sum(1 for r in rows if r.get("result") == "lost")
+        durations = [float(r["duration_sec"]) for r in rows if r.get("duration_sec")]
+        return {"n": len(rows), "won": won, "lost": lost,
+                "win_rate": _percent(won, won + lost) if (won + lost) else None,
+                "avg_min": round(statistics.mean(durations) / 60, 1) if durations else None}
+
+    return {
+        "play": stats([r for r in records if r.get("on_play") is True]),
+        "draw": stats([r for r in records if r.get("on_play") is False]),
+        "unknown": {"n": sum(1 for r in records if r.get("on_play") is None)},
+    }
+
+
 def summarise_matches(records: list[dict]) -> dict:
     """Enough statistics to be useful without pretending to be a thesis."""
     durations = [float(r.get("duration_sec") or 0) for r in records if r.get("duration_sec")]
@@ -187,6 +208,7 @@ def summarise_matches(records: list[dict]) -> dict:
         "by_mode": table(by_mode),
         "matchups": summarise_matchups(records),
         "lengths": summarise_lengths(records),
+        "openings": summarise_openings(records),
     }
 
 
@@ -300,6 +322,9 @@ pre{margin:6px 0 0;white-space:pre-wrap;color:var(--muted);font-size:12px}
       <div style="overflow:auto"><table id="matchup-table"></table></div>
       <div class="sub" id="matchup-note" style="margin-top:8px"></div>
     </div>
+    <h2>Play vs draw</h2>
+    <div class="panel"><div id="opening-summary"></div>
+      <div class="sub">On the play means this account took turn 1. Matches joined mid-game are listed as unknown.</div></div>
     <h2>Game length</h2>
     <div class="panel"><div id="length-summary"></div></div>
     <h2>Matches <span class="sub" id="match-count"></span></h2>
@@ -431,8 +456,8 @@ function renderMatches(rows) {
     if (typeof av === 'string' || typeof bv === 'string') return String(av ?? '').localeCompare(String(bv ?? '')) * matchSort.dir;
     return ((av ?? 0) - (bv ?? 0)) * matchSort.dir;
   });
-  const head = ['ts:Date', 'mode:Mode', 'deck:Deck', 'opponent_deck:Opponent', 'duration_sec:Minutes',
-                'result:Result', 'safety_concede:Conceded', 'account:Account'];
+  const head = ['ts:Date', 'mode:Mode', 'deck:Deck', 'opponent_deck:Opponent', 'on_play:Opening',
+                'duration_sec:Minutes', 'result:Result', 'safety_concede:Conceded', 'account:Account'];
   $('match-table').innerHTML = '<thead><tr>' + head.map(h => {
     const [k, label] = h.split(':');
     return `<th data-k="${k}">${label}</th>`;
@@ -440,7 +465,8 @@ function renderMatches(rows) {
     const cls = m.result === 'won' ? 'win' : m.result === 'lost' ? 'loss' : '';
     const mins = m.duration_sec ? fmt(m.duration_sec / 60) : '-';
     return `<tr><td>${(m.ts || '').replace('T', ' ').slice(0, 16)}</td><td>${m.mode || ''}</td>
-      <td>${m.deck || ''}</td><td>${m.opponent_deck || ''}</td><td class="num">${mins}</td>
+      <td>${m.deck || ''}</td><td>${m.opponent_deck || ''}</td>
+      <td>${m.on_play === true ? 'play' : m.on_play === false ? 'draw' : '-'}</td><td class="num">${mins}</td>
       <td class="${cls}">${m.result || ''}</td><td>${m.safety_concede ? 'yes' : ''}</td>
       <td>${m.account || ''}</td></tr>`;
   }).join('') + '</tbody>';
@@ -609,6 +635,30 @@ function renderMatchup(rows) {
     'Opponent colours are inferred from the cards actually seen.';
 }
 
+function renderOpenings(rows) {
+  const groups = [
+    ['on the play', rows.filter(r => r.on_play === true)],
+    ['on the draw', rows.filter(r => r.on_play === false)],
+    ['unknown', rows.filter(r => r.on_play === null || r.on_play === undefined)],
+  ];
+  if (!rows.length) { $('opening-summary').innerHTML = '<div class="empty">no matches in range</div>'; return; }
+  const line = ([label, subset]) => {
+    const won = subset.filter(r => r.result === 'won').length;
+    const lost = subset.filter(r => r.result === 'lost').length;
+    const rate = (won + lost) ? Math.round((won / (won + lost)) * 100) : null;
+    const durs = subset.map(r => r.duration_sec).filter(Boolean).map(s => s / 60);
+    const avg = durs.length ? durs.reduce((a, b) => a + b, 0) / durs.length : null;
+    const cls = rate === null ? 'sub' : (rate >= 50 ? 'win' : 'loss');
+    return `<tr><td>${label}</td><td class="num">${subset.length}</td>
+      <td class="num">${won}W/${lost}L</td>
+      <td class="num ${cls}">${rate === null ? '-' : rate + '%'}</td>
+      <td class="num">${avg === null ? '-' : fmt(avg) + 'm'}</td></tr>`;
+  };
+  $('opening-summary').innerHTML = `<table><thead><tr><th>Group</th><th class="num">n</th>
+    <th class="num">record</th><th class="num">win rate</th><th class="num">avg length</th></tr></thead>
+    <tbody>${groups.filter(g => g[1].length).map(line).join('')}</tbody></table>`;
+}
+
 function renderLengths(rows) {
   const all = rows.map(r => r.duration_sec).filter(Boolean).map(s => s / 60);
   if (!all.length) { $('length-summary').innerHTML = '<div class="empty">no matches in range</div>'; return; }
@@ -642,6 +692,7 @@ function renderAll() {
   dayChart(matches);
   barChart('chart-deck', deckRows(matches).slice(0, 12), 'deck', 'won', '#4aa3ff');
   renderMatchup(matches);
+  renderOpenings(matches);
   renderLengths(matches);
   renderMatches(matches);
   renderConcedes(concedes);

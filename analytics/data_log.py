@@ -24,7 +24,8 @@ Schemas
     {"ts": "...", "epoch": 1764..., "match_id": "...", "account": "...",
      "mode": "starter|historic", "deck": "WB", "opponent_deck": "inferred WU",
      "opponent_colours": "WU", "opponent_cards": ["..."], "duration_sec": 412.3,
-     "result": "won|lost|unknown", "turns": 12, "safety_concede": false}
+     "result": "won|lost|unknown", "turns": 12, "safety_concede": false,
+     "on_play": true}
 
 ``safety_concedes.jsonl`` -- one line per claimed concession, with the board at
 that moment::
@@ -343,6 +344,7 @@ def record_match(
     turns=None,
     safety_concede=False,
     opponent_cards=None,
+    on_play=None,
 ) -> bool:
     """Write one match line. Safe to call from any thread; never raises."""
     try:
@@ -363,6 +365,9 @@ def record_match(
             "result": str(result or "unknown"),
             "turns": turns,
             "safety_concede": bool(safety_concede),
+            # True = took turn 1 (on the play), False = on the draw, None = unknown
+            # (a match joined mid-game never shows turn 1).
+            "on_play": None if on_play is None else bool(on_play),
         }
         return _append(MATCHES_FILE, record, DATASET_MATCHES)
     except Exception as exc:
