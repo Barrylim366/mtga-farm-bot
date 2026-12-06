@@ -12078,7 +12078,6 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
             data_log.record_safety_concede(
                 reason=reason,
                 match_id=self.last_match_id(),
-                account=self._current_account_screen_name,
                 mode=self._game_mode,
                 deck=self.current_deck_label(),
                 state=self.updated_game_state,

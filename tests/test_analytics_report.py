@@ -36,7 +36,7 @@ def _seed(records, concedes=()):
 
 
 def match(day="2026-12-01", result="won", deck="WB", duration=300.0, conceded=False):
-    return {"ts": f"{day}T22:00:00+13:00", "match_id": "m", "account": "luteus",
+    return {"ts": f"{day}T22:00:00+13:00", "match_id": "m",
             "mode": "starter", "deck": deck, "opponent_deck": "inferred WU",
             "duration_sec": duration, "result": result, "turns": 8,
             "safety_concede": conceded}
@@ -94,7 +94,6 @@ class ReportTest(unittest.TestCase):
         self.assertIn("<script>", html)
         self.assertNotIn("http://", html)   # offline: no external assets
         self.assertNotIn("https://", html)
-        self.assertIn("luteus", html)
         self.assertIn("Safety concedes", html)
 
     def test_writing_a_report_creates_a_file_in_the_analytics_folder(self):

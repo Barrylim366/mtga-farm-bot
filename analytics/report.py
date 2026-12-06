@@ -3,7 +3,7 @@
 Two datasets, one page:
 
 * **Matches** -- one row per match (mode, decks, duration, result, whether a safety
-  concession fired), with win rate by mode/deck/account and a per-day series.
+  concession fired), with win rate by mode and deck and a per-day series.
 * **Safety concedes** -- every claimed concession with the board at that moment
   (hand, outside-hand cards, battlefield both sides, stack both sides, target and
   choice flags), summarised by reason and by deck.
@@ -181,7 +181,6 @@ def summarise_matches(records: list[dict]) -> dict:
     concedes = sum(1 for r in records if r.get("safety_concede"))
     by_day: dict[str, list[dict]] = _group(records, lambda r: r.get("ts", "")[:10])
     by_deck: dict[str, list[dict]] = _group(records, lambda r: r.get("deck"))
-    by_account: dict[str, list[dict]] = _group(records, lambda r: r.get("account"))
     by_mode: dict[str, list[dict]] = _group(records, lambda r: r.get("mode"))
 
     def table(groups: dict, min_n: int = 1) -> list[dict]:
@@ -204,7 +203,6 @@ def summarise_matches(records: list[dict]) -> dict:
         "days": len(by_day),
         "by_day": [{"name": day, **_outcome(items)} for day, items in sorted(by_day.items())],
         "by_deck": table(by_deck),
-        "by_account": table(by_account),
         "by_mode": table(by_mode),
         "matchups": summarise_matchups(records),
         "lengths": summarise_lengths(records),
@@ -299,7 +297,6 @@ pre{margin:6px 0 0;white-space:pre-wrap;color:var(--muted);font-size:12px}
     <label>From<input type="date" id="from"></label>
     <label>To<input type="date" id="to"></label>
     <label>Mode<select id="mode"><option value="">all</option></select></label>
-    <label>Account<select id="account"><option value="">all</option></select></label>
     <label>Deck<select id="deck"><option value="">all</option></select></label>
     <label>&nbsp;<button id="reset" style="background:#262b33;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 10px;cursor:pointer">Reset</button></label>
   </div>
@@ -324,7 +321,7 @@ pre{margin:6px 0 0;white-space:pre-wrap;color:var(--muted);font-size:12px}
     </div>
     <h2>Play vs draw</h2>
     <div class="panel"><div id="opening-summary"></div>
-      <div class="sub">On the play means this account took turn 1. Matches joined mid-game are listed as unknown.</div></div>
+      <div class="sub">On the play means you took turn 1. Matches joined mid-game are listed as unknown.</div></div>
     <h2>Game length</h2>
     <div class="panel"><div id="length-summary"></div></div>
     <h2>Matches <span class="sub" id="match-count"></span></h2>
@@ -357,13 +354,12 @@ function fillSelect(id, values) {
 
 function filtered() {
   const from = $('from').value, to = $('to').value;
-  const mode = $('mode').value, account = $('account').value, deck = $('deck').value;
+  const mode = $('mode').value, deck = $('deck').value;
   const keep = (r) => {
     const day = (r.ts || "").slice(0, 10);
     if (from && day < from) return false;
     if (to && day > to) return false;
     if (mode && (r.mode || "") !== mode) return false;
-    if (account && (r.account || "") !== account) return false;
     if (deck && (r.deck || "") !== deck) return false;
     return true;
   };
@@ -457,7 +453,7 @@ function renderMatches(rows) {
     return ((av ?? 0) - (bv ?? 0)) * matchSort.dir;
   });
   const head = ['ts:Date', 'mode:Mode', 'deck:Deck', 'opponent_deck:Opponent', 'on_play:Opening',
-                'duration_sec:Minutes', 'result:Result', 'safety_concede:Conceded', 'account:Account'];
+                'duration_sec:Minutes', 'result:Result', 'safety_concede:Conceded'];
   $('match-table').innerHTML = '<thead><tr>' + head.map(h => {
     const [k, label] = h.split(':');
     return `<th data-k="${k}">${label}</th>`;
@@ -467,8 +463,7 @@ function renderMatches(rows) {
     return `<tr><td>${(m.ts || '').replace('T', ' ').slice(0, 16)}</td><td>${m.mode || ''}</td>
       <td>${m.deck || ''}</td><td>${m.opponent_deck || ''}</td>
       <td>${m.on_play === true ? 'play' : m.on_play === false ? 'draw' : '-'}</td><td class="num">${mins}</td>
-      <td class="${cls}">${m.result || ''}</td><td>${m.safety_concede ? 'yes' : ''}</td>
-      <td>${m.account || ''}</td></tr>`;
+      <td class="${cls}">${m.result || ''}</td><td>${m.safety_concede ? 'yes' : ''}</td></tr>`;
   }).join('') + '</tbody>';
   $('match-count').textContent = `(${matchRows.length})`;
   document.querySelectorAll('#match-table th').forEach(th => {
@@ -707,13 +702,12 @@ function init() {
   const dates = [...DATA.matches, ...DATA.concedes].map(r => (r.ts || '').slice(0, 10)).filter(Boolean).sort();
   if (dates.length) { $('from').value = DATA.range.from || dates[0]; $('to').value = DATA.range.to || dates[dates.length - 1]; }
   fillSelect('mode', unique(DATA.matches, 'mode'));
-  fillSelect('account', unique(DATA.matches, 'account'));
   fillSelect('deck', unique(DATA.matches, 'deck'));
-  ['from', 'to', 'mode', 'account', 'deck'].forEach(id => $(id).addEventListener('change', renderAll));
+  ['from', 'to', 'mode', 'deck'].forEach(id => $(id).addEventListener('change', renderAll));
   $('matchup-metric').addEventListener('change', () => renderMatchup(filtered().matches));
   $('reset').onclick = () => {
     ['from', 'to'].forEach(id => $(id).value = '');
-    ['mode', 'account', 'deck'].forEach(id => $(id).value = '');
+    ['mode', 'deck'].forEach(id => $(id).value = '');
     renderAll();
   };
   renderAll();

@@ -432,7 +432,6 @@ class Game:
                         match_id = controller.last_match_id()
                     data_log.record_match(
                         match_id=match_id,
-                        account=getattr(controller, "_current_account_screen_name", None),
                         mode=getattr(controller, "_game_mode", ""),
                         deck=(controller.current_deck_label()
                               if hasattr(controller, "current_deck_label") else ""),

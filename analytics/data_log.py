@@ -21,7 +21,7 @@ Schemas
 -------
 ``matches.jsonl`` -- one line per match::
 
-    {"ts": "...", "epoch": 1764..., "match_id": "...", "account": "...",
+    {"ts": "...", "epoch": 1764..., "match_id": "...",
      "mode": "starter|historic", "deck": "WB", "opponent_deck": "inferred WU",
      "opponent_colours": "WU", "opponent_cards": ["..."], "duration_sec": 412.3,
      "result": "won|lost|unknown", "turns": 12, "safety_concede": false,
@@ -30,7 +30,7 @@ Schemas
 ``safety_concedes.jsonl`` -- one line per claimed concession, with the board at
 that moment::
 
-    {"ts": "...", "match_id": "...", "account": "...", "reason": "...",
+    {"ts": "...", "match_id": "...", "reason": "...",
      "mode": "starter", "deck": "WB", "opponent_deck": "inferred WU",
      "hand": [...], "outside_hand": [...], "top_revealed": false,
      "battlefield": [...], "opponent_battlefield": [...],
@@ -336,7 +336,6 @@ def _colours_of(cards: list[dict]) -> str:
 def record_match(
     *,
     match_id=None,
-    account=None,
     mode="",
     deck="",
     duration_sec=0.0,
@@ -355,7 +354,6 @@ def record_match(
             "ts": ts,
             "epoch": epoch,
             "match_id": str(match_id) if match_id else None,
-            "account": str(account) if account else None,
             "mode": str(mode or ""),
             "deck": str(deck or ""),
             "opponent_deck": f"inferred {colours}" if colours else "unknown",
@@ -379,7 +377,6 @@ def record_safety_concede(
     *,
     reason="",
     match_id=None,
-    account=None,
     mode="",
     deck="",
     state=None,
@@ -416,7 +413,6 @@ def record_safety_concede(
             "ts": ts,
             "epoch": epoch,
             "match_id": str(match_id) if match_id else None,
-            "account": str(account) if account else None,
             "reason": str(reason or ""),
             "mode": str(mode or ""),
             "deck": str(deck or ""),
