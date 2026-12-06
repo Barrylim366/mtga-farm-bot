@@ -265,6 +265,7 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         # Data logging: who took turn 1 (on the play) for this match.
         self.__on_play = None
         self.__on_play_match_id = None
+        self.__opening_seen = False
         self.__concede_completed_event = threading.Event()
         self.__inactivity_timeout = 180  # 3 minutes in seconds
         self.__has_mulled_keep = False
@@ -12012,27 +12013,42 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
     def __note_opening_turn(self) -> None:
         """Derive on-the-play from who owns turn 1, once per match.
 
-        Arena publishes only ``activePlayer``; the player active on turn 1 is the
-        one on the play. Cheap enough for the log callback: it returns as soon as
-        the answer is known for the current match.
+        Arena's ``turnInfo`` carries only activePlayer/decisionPlayer, so the turn
+        NUMBER has to come from the players array (that is where it lives: the
+        first state of a match has both players at turnNumber 1). The player
+        active then is the one on the play. A match that is already past turn 1
+        when we first see it stays unknown rather than guessing.
         """
         try:
             match_id = self.__live_match_id or self.__last_seen_match_id
             if match_id != self.__on_play_match_id:
                 self.__on_play = None
                 self.__on_play_match_id = match_id
-            if self.__on_play is not None:
+                self.__opening_seen = False
+            if self.__on_play is not None or self.__opening_seen:
                 return
             seat = self.local_seat_id()
             if seat is None:
                 return
-            info = self.updated_game_state.get_turn_info() or {}
-            if info.get("turnNumber") != 1:
+            state = self.updated_game_state
+            info = state.get_turn_info() or {}
+            turn = info.get("turnNumber")
+            if turn is None:
+                for player in state.get_players() or []:
+                    if player.get("turnNumber") is not None:
+                        turn = player.get("turnNumber")
+                        break
+            if turn is None:
+                return
+            if int(turn) != 1:
+                # Joined mid-game: the question can no longer be answered.
+                self.__opening_seen = True
                 return
             active = info.get("activePlayer")
             if active is None:
                 return
             self.__on_play = int(active) == int(seat)
+            self.__opening_seen = True
         except Exception:
             pass
 

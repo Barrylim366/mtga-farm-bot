@@ -200,5 +200,74 @@ class MatchIdSurvivesResetTest(unittest.TestCase):
         self.c._Controller__conceded_match_id = "match-41"
         self.c._Controller__last_known_match_id = "match-42"
         self.assertFalse(self.c.safety_conceded_for(None))
+
+class OnPlayTest(unittest.TestCase):
+    """On the play is derived from who owns turn 1; unknown stays unknown."""
+
+    class _State:
+        """Mirrors the real payload: turnInfo has no turnNumber, players do."""
+
+        def __init__(self, turn, players=None):
+            self._turn = turn
+            self._players = players or []
+
+        def get_turn_info(self):
+            return self._turn
+
+        def get_players(self):
+            return self._players
+
+    def setUp(self):
+        handle = tempfile.NamedTemporaryFile(suffix=".log", delete=False)
+        handle.close()
+        self.c = Controller(handle.name)
+        self.addCleanup(lambda: os.path.exists(handle.name) and os.unlink(handle.name))
+
+    def _turn_one(self, active, seat=2):
+        self.c._Controller__system_seat_id = seat
+        self.c.updated_game_state = self._State(
+            {"activePlayer": active, "decisionPlayer": active},
+            players=[{"systemSeatNumber": 1, "turnNumber": 1},
+                     {"systemSeatNumber": 2, "turnNumber": 1}])
+        self.c._Controller__note_opening_turn()
+
+    def test_turn_one_for_us_is_on_the_play(self):
+        self._turn_one(active=2, seat=2)
+        self.assertIs(self.c.on_play(), True)
+
+    def test_turn_one_for_them_is_on_the_draw(self):
+        self._turn_one(active=1, seat=2)
+        self.assertIs(self.c.on_play(), False)
+
+    def test_the_turn_number_is_read_from_the_players_array(self):
+        # 2026-12-05: turnInfo carries only activePlayer, so a turnNumber-only
+        # check never fired and every recorded match logged on_play=null.
+        self._turn_one(active=2, seat=2)
+        self.assertIs(self.c.on_play(), True)
+
+    def test_a_match_joined_late_stays_unknown_and_stops_asking(self):
+        self.c._Controller__system_seat_id = 2
+        self.c.updated_game_state = self._State(
+            {"activePlayer": 2},
+            players=[{"systemSeatNumber": 1, "turnNumber": 5},
+                     {"systemSeatNumber": 2, "turnNumber": 5}])
+        self.c._Controller__note_opening_turn()
+        self.assertIsNone(self.c.on_play())
+        self.assertTrue(self.c._Controller__opening_seen)
+
+    def test_a_state_without_turn_numbers_waits_for_one(self):
+        self.c._Controller__system_seat_id = 2
+        self.c.updated_game_state = self._State({"activePlayer": 2}, players=[])
+        self.c._Controller__note_opening_turn()
+        self.assertIsNone(self.c.on_play())
+        self.assertFalse(self.c._Controller__opening_seen)
+
+    def test_the_answer_sticks_for_the_match(self):
+        self._turn_one(active=2, seat=2)
+        self.c.updated_game_state = self._State({"activePlayer": 1},
+                                                players=[{"systemSeatNumber": 1, "turnNumber": 4}])
+        self.c._Controller__note_opening_turn()
+        self.assertIs(self.c.on_play(), True)
+
 if __name__ == "__main__":
     unittest.main()
