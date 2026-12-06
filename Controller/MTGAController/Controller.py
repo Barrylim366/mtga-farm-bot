@@ -12010,14 +12010,13 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         except Exception:
             return None
 
-    def __note_opening_turn(self) -> None:
+    def __note_opening_turn(self, raw_json: str | None = None) -> None:
         """Derive on-the-play from who owns turn 1, once per match.
 
-        Arena's ``turnInfo`` carries only activePlayer/decisionPlayer, so the turn
-        NUMBER has to come from the players array (that is where it lives: the
-        first state of a match has both players at turnNumber 1). The player
-        active then is the one on the play. A match that is already past turn 1
-        when we first see it stays unknown rather than guessing.
+        Read straight from the game-state payload rather than the merged state:
+        the merged players list does not reliably keep ``turnNumber``, and that is
+        exactly where Arena puts it (turnInfo carries only activePlayer and
+        decisionPlayer). A match first seen after turn 1 stays unknown.
         """
         try:
             match_id = self.__live_match_id or self.__last_seen_match_id
@@ -12027,28 +12026,36 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
                 self.__opening_seen = False
             if self.__on_play is not None or self.__opening_seen:
                 return
-            seat = self.local_seat_id()
-            if seat is None:
+            if not raw_json or '"turnNumber"' not in raw_json:
                 return
-            state = self.updated_game_state
-            info = state.get_turn_info() or {}
-            turn = info.get("turnNumber")
-            if turn is None:
-                for player in state.get_players() or []:
-                    if player.get("turnNumber") is not None:
-                        turn = player.get("turnNumber")
-                        break
-            if turn is None:
-                return
-            if int(turn) != 1:
-                # Joined mid-game: the question can no longer be answered.
+            payload = json.loads(raw_json)
+            messages = (payload.get("greToClientEvent", {}).get("greToClientMessages")
+                        or [payload])
+            for message in messages:
+                state = message.get("gameStateMessage") or {}
+                turn = state.get("turnInfo") or {}
+                active = turn.get("activePlayer")
+                if active is None:
+                    continue
+                numbers = [p.get("turnNumber") for p in (state.get("players") or [])
+                           if p.get("turnNumber") is not None]
+                if not numbers:
+                    continue
+                seat = self.local_seat_id()
+                for known in (message.get("systemSeatIds") or []):
+                    try:
+                        seat = int(known)
+                    except (TypeError, ValueError):
+                        pass
+                if seat is None:
+                    return
+                if int(max(numbers)) != 1:
+                    # Joined mid-game: the question can no longer be answered.
+                    self.__opening_seen = True
+                    return
+                self.__on_play = int(active) == int(seat)
                 self.__opening_seen = True
                 return
-            active = info.get("activePlayer")
-            if active is None:
-                return
-            self.__on_play = int(active) == int(seat)
-            self.__opening_seen = True
         except Exception:
             pass
 
@@ -13175,7 +13182,8 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         # unchanged; Arena-observed progress resets its 30-second window.
         self.__update_stall_watchdog()
         # Data logging: once per match, note whether we were on the play.
-        self.__note_opening_turn()
+        if pattern == self.patterns["game_state"]:
+            self.__note_opening_turn(line_containing_pattern)
 
     def _main_quests_completed_absolute(self) -> int | None:
         """Daily quests this account has completed RIGHT NOW (by bot or human),
