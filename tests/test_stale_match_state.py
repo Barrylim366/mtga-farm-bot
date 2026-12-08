@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -37,7 +38,11 @@ IN_GAME_LINE = (
 def make_controller() -> Controller:
     handle = tempfile.NamedTemporaryFile(suffix=".log", delete=False)
     handle.close()
-    return Controller(handle.name)
+    controller = Controller(handle.name)
+    # Fixture rule: a test controller must never touch the screen.
+    controller._locate_image_center_in_scaled_arena_region = lambda *args, **kwargs: None
+    controller._click_image_in_scaled_arena_region = lambda *args, **kwargs: False
+    return controller
 
 
 def age_log(controller: Controller, seconds: float) -> None:
@@ -98,6 +103,46 @@ class CachedRegionAgeTest(unittest.TestCase):
         self.c._last_good_arena_region_ts = time.time() - (Controller.CACHED_REGION_MAX_AGE_SECONDS + 1)
         self.assertFalse(self.c._should_reuse_cached_arena_region())
         self.assertEqual(self.c._last_good_arena_region, (579, 74, 1920, 1080))
+
+    def test_a_fresh_populated_region_is_returned_without_a_detection(self):
+        cached = (579, 74, 1920, 1080)
+        self.c._arena_region = cached
+        self.c._last_good_arena_region_ts = time.time() - 30
+        calls = []
+        self.c._arena_region_provider = SimpleNamespace(
+            acquire=lambda: calls.append("acquire"),
+            reacquire=lambda: calls.append("reacquire"),
+            last_detection_result=None,
+        )
+        before = self.c._last_good_arena_region_ts
+        self.assertEqual(self.c._ensure_arena_region(), cached)
+        self.assertEqual(calls, [])
+        self.assertEqual(self.c._last_good_arena_region_ts, before,
+                         "a cache hit must not refresh the verification timestamp")
+
+    def test_an_old_populated_region_forces_a_new_detection(self):
+        self.c._arena_region = self.c._last_good_arena_region
+        self.c._last_good_arena_region_ts = time.time() - (Controller.CACHED_REGION_MAX_AGE_SECONDS + 1)
+        calls = []
+        fresh = (100, 200, 1600, 900)
+        self.c._arena_region_provider = SimpleNamespace(
+            acquire=lambda: calls.append("acquire") or fresh,
+            reacquire=lambda: calls.append("reacquire") or fresh,
+            last_detection_result=None,
+        )
+        self.assertEqual(self.c._ensure_arena_region(), fresh)
+        self.assertEqual(calls, ["reacquire"])
+        self.assertEqual(self.c._last_good_arena_region, fresh)
+
+    def test_an_old_region_is_not_reused_when_reacquisition_fails(self):
+        self.c._arena_region = self.c._last_good_arena_region
+        self.c._last_good_arena_region_ts = time.time() - (Controller.CACHED_REGION_MAX_AGE_SECONDS + 1)
+        self.c._arena_region_provider = SimpleNamespace(
+            acquire=lambda: None,
+            reacquire=lambda: None,
+            last_detection_result=None,
+        )
+        self.assertIsNone(self.c._ensure_arena_region())
 
 
 if __name__ == "__main__":

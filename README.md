@@ -736,7 +736,7 @@ The page carries KPI cards, matches per day, win rate by deck, a
 rate, average game length and safety-concede rate), a **game length** breakdown
 (overall, won vs lost, per deck), a **play versus draw** breakdown (volume, record,
 win rate and average length for each), and a sortable concede table with expandable
-card lists. Every section filters live by date range, mode, account and deck. Reports
+card lists. Every section filters live by date range, mode and deck. Reports
 are written to `runtime/analytics/reports/` and opened automatically.
 
 ## Architecture

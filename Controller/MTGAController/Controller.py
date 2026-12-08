@@ -1441,10 +1441,16 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         arena = None
         if force_reacquire:
             arena = self._arena_region_provider.reacquire()
-        elif self._arena_region is None:
-            arena = self._arena_region_provider.acquire()
+        elif self._arena_region is not None:
+            if self._cached_arena_region_is_fresh():
+                # A cache hit is not a detection: return it without refreshing the
+                # timestamp, or repeated use would keep an old rectangle alive forever.
+                return self._arena_region
+            # The provider's acquire() can hand back its own cache; reacquire()
+            # clears it and performs the detection the age limit is asking for.
+            arena = self._arena_region_provider.reacquire()
         else:
-            arena = self._arena_region
+            arena = self._arena_region_provider.acquire()
 
         if arena is not None:
             try:
@@ -1528,6 +1534,11 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
             return
         self._last_good_arena_region = (ax, ay, aw, ah)
         self._last_good_arena_region_ts = time.time()
+
+    def _cached_arena_region_is_fresh(self) -> bool:
+        """True while the last located rectangle is younger than the age limit."""
+        age = self._region_age()
+        return age is not None and age < self.CACHED_REGION_MAX_AGE_SECONDS
 
     def _should_reuse_cached_arena_region(self) -> bool:
         # Geometry that has not been re-confirmed for this long is not evidence
@@ -1633,6 +1644,12 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         cached = self._last_good_arena_region
         if cached is None:
             bot_logger.log_error(f"{label}: no arena_region available for UI action.")
+            return None
+        if not self._cached_arena_region_is_fresh():
+            bot_logger.log_error(
+                f"{label}: cached arena_region={cached} is older than "
+                f"{self.CACHED_REGION_MAX_AGE_SECONDS:.0f}s; refusing stale UI coordinates."
+            )
             return None
         age = max(0.0, time.time() - self._last_good_arena_region_ts)
         bot_logger.log_info(f"{label}: using cached arena_region={cached} age={age:.1f}s for UI action.")
@@ -11911,7 +11928,13 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
             return False
 
     def current_deck_label(self) -> str:
-        """The deck the bot believes it is playing, for the data log."""
+        """The deck the bot believes it is playing, for the data log.
+
+        Historic selections are stored as thumbnail paths under
+        ``Accounts/<screen name>/``; only the file name is a deck label. Keeping
+        the full path would write the account name and install path into the
+        datasets, which must not contain either.
+        """
         try:
             if self._game_mode == "starter" and self._starter_selected_deck:
                 selection = self._starter_selected_deck
@@ -11922,8 +11945,8 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
                 account = (self._current_account_screen_name or "").strip().casefold()
                 value = self._historic_selected_deck.get(account)
                 if value:
-                    return str(value)
-                return str(next(iter(self._historic_selected_deck.values())))
+                    return os.path.basename(str(value))
+                return os.path.basename(str(next(iter(self._historic_selected_deck.values()))))
             return str(self._preferred_historic_deck or "")
         except Exception:
             return ""
@@ -13049,8 +13072,9 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         if pattern not in (self.patterns["game_state"], self.patterns["timer_state"], self.patterns["match_completed"]):
             self.__observe_watchdog_payload(payload)
         runtime_status.touch_playerlog_event(state=str(current_state))
+        accepted_game_state = False
         if pattern == self.patterns["game_state"]:
-            self.__update_game_state(json.loads(line_containing_pattern))
+            accepted_game_state = self.__update_game_state(json.loads(line_containing_pattern)) is not False
             if self._queue_spam_thread and self._queue_spam_thread.is_alive():
                 self._stop_queue_spam = True
             if self._queue_spam_thread and self._queue_spam_thread.is_alive():
@@ -13180,8 +13204,9 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         # the signature. Repeated snapshots and retries leave that signature
         # unchanged; Arena-observed progress resets its 30-second window.
         self.__update_stall_watchdog()
-        # Data logging: once per match, note whether we were on the play.
-        if pattern == self.patterns["game_state"]:
+        # Data logging: once per match, note whether we were on the play. A late
+        # message from a retired match must not touch the live match's opening.
+        if pattern == self.patterns["game_state"] and accepted_game_state:
             self.__note_opening_turn(line_containing_pattern)
 
     def _main_quests_completed_absolute(self) -> int | None:
@@ -21115,7 +21140,8 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
                 self.__unreachable_cast_ids.pop(instance_id, None)
             self.__inst_id_grp_id_dict[instance_id] = grp_id
 
-    def __update_game_state(self, raw_dict: dict):
+    def __update_game_state(self, raw_dict: dict) -> bool | None:
+        """Merge one update; returns False only when a retired match's late diff was rejected."""
         incoming_match_id = self.__extract_match_id_from_raw_dict(raw_dict)
         if (
             incoming_match_id
@@ -21124,7 +21150,8 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         ):
             # Reject before touching any merged state. A late diff from the
             # completed match must not contaminate the next match's baseline.
-            return
+            # Return False so telemetry keyed to an accepted update can skip it.
+            return False
 
         # Derive the local player's systemSeatId from incoming messages (if present)
         system_seat_id = Controller.__get_system_seat_id_from_raw_dict(raw_dict)
@@ -21153,11 +21180,6 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         if incoming_match_id and incoming_match_id != self.__retired_match_id:
             self.__last_seen_match_id = incoming_match_id
             self.__last_known_match_id = incoming_match_id
-        # Data logging: collect the opponent's cards while the match is live.
-        # By match end the client has usually dropped that state, which is why the
-        # first recorded week showed an "unknown" opponent on every line.
-        self.__note_opponent_cards()
-
         outcome = self.__infer_match_won_from_raw_dict(raw_dict)
         if outcome is not None:
             self.__last_match_won = outcome
@@ -21185,6 +21207,9 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
                     self.__concede_outcome = None
                 self.__live_match_id = incoming_match_id
             self.__observe_watchdog_payload(raw_dict)
+        # Data logging: collect after the merge so a card that first appears in
+        # this update is seen, and skip updates rejected as a retired match.
+        self.__note_opponent_cards()
         keep_observed = self.__infer_keep_from_raw_dict(raw_dict)
         if self.__has_local_mulligan_request(raw_dict) and not keep_observed:
             self.__clear_premature_mulligan_keep("Local MulliganReq observed: clearing premature keep state.")

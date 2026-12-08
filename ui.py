@@ -10,6 +10,7 @@ import time
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps, ImageStat, ImageTk
 import json
 import threading
+import webbrowser
 import account_balances
 import account_login
 import overlay
@@ -8191,8 +8192,10 @@ class DataLoggingWindow(_FireSubWindow):
             ))
 
         status_y = buttons_y + 44
-        cv.create_text(28, status_y, textvariable=self._status, width=380, fill=c["text_muted"],
-                       font=("Segoe UI", 9), anchor="nw")
+        status_item = cv.create_text(28, status_y, text=self._status.get(), width=380,
+                                     fill=c["text_muted"], font=("Segoe UI", 9), anchor="nw")
+        self._status.trace_add(
+            "write", lambda *_args: cv.itemconfigure(status_item, text=self._status.get()))
         panel(top, status_y + 32)
 
     # ---- behaviour -------------------------------------------------------
@@ -8226,7 +8229,7 @@ class DataLoggingWindow(_FireSubWindow):
             return
         self._status.set(f"Written: {path}")
         try:
-            os.startfile(str(path))  # type: ignore[attr-defined]
+            webbrowser.open(path.resolve().as_uri())
         except Exception:
             pass
 

@@ -118,6 +118,26 @@ class ControllerTelemetryTest(unittest.TestCase):
         self.c._preferred_historic_deck = "[HIS] UG Merfolk"
         self.assertEqual(self.c.current_deck_label(), "[HIS] UG Merfolk")
 
+    def test_a_historic_deck_label_keeps_only_the_thumbnail_filename(self):
+        # The stored value lives under Accounts/<screen name>/; the account name
+        # and install path must never reach the datasets.
+        self.c._game_mode = "historic"
+        self.c._starter_selected_deck = None
+        self.c._current_account_screen_name = "mycoides"
+        self.c._historic_selected_deck = {
+            "mycoides": os.path.join(ROOT, "Accounts", "mycoides", "[HIS] UG Merfolk.png"),
+        }
+        self.assertEqual(self.c.current_deck_label(), "[HIS] UG Merfolk.png")
+
+    def test_the_historic_fallback_also_drops_the_path(self):
+        self.c._game_mode = "historic"
+        self.c._starter_selected_deck = None
+        self.c._current_account_screen_name = "not-configured"
+        self.c._historic_selected_deck = {
+            "someone": os.path.join(ROOT, "Accounts", "someone", "Deck.png"),
+        }
+        self.assertEqual(self.c.current_deck_label(), "Deck.png")
+
     def test_an_unknown_seat_and_choice_state_are_safe(self):
         self.assertIsNone(self.c.local_seat_id())
         self.assertFalse(self.c.pending_choice_prompt())

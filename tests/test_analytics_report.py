@@ -72,6 +72,19 @@ class ReportTest(unittest.TestCase):
         records = [match(result="won"), match(result="unknown")]
         self.assertEqual(report.summarise_matches(records)["win_rate"], 100.0)
 
+    def test_the_page_percentage_helper_divides_by_the_supplied_total(self):
+        # The page computes win/deck/concede rates in JavaScript; the helper must
+        # take a part and a total, not add them together.
+        html = report.build_report(dataset="matches")
+        self.assertIn("const pct = (part, total) =>", html)
+        self.assertNotIn("const pct = (a, b) => (a + b)", html)
+
+    def test_recorded_labels_cannot_close_the_embedded_script(self):
+        _seed([match(deck="</script><b>not markup</b>")])
+        html = report.build_report(dataset="matches")
+        self.assertNotIn("</script><b>not markup</b>", html)
+        self.assertIn("\\u003c/script\\u003e", html)
+
     def test_concede_summary_counts_reasons_and_flags(self):
         summary = report.summarise_concedes([concede(reason="stall"), concede(reason="stall"),
                                              concede(reason="timeout")])

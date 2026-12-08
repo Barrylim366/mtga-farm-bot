@@ -338,7 +338,9 @@ pre{margin:6px 0 0;white-space:pre-wrap;color:var(--muted);font-size:12px}
 <script>
 const DATA = __DATA__;
 const $ = (id) => document.getElementById(id);
-const pct = (a, b) => (a + b) ? Math.round((a / (a + b)) * 1000) / 10 : 0;
+const pct = (part, total) => total ? Math.round((part / total) * 1000) / 10 : 0;
+const esc = (value) => String(value ?? '').replace(/[&<>"']/g,
+  (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 const fmt = (n, d = 1) => Number(n).toFixed(d);
 
 function unique(rows, key) {
@@ -348,7 +350,7 @@ function unique(rows, key) {
 function fillSelect(id, values) {
   const sel = $(id);
   const keep = sel.value;
-  sel.innerHTML = '<option value="">all</option>' + values.map(v => `<option>${v}</option>`).join('');
+  sel.innerHTML = '<option value="">all</option>' + values.map(v => `<option>${esc(v)}</option>`).join('');
   if (values.includes(keep)) sel.value = keep;
 }
 
@@ -376,15 +378,19 @@ function kpis(matches, concedes) {
   const o = outcome(matches);
   const durations = matches.map(m => m.duration_sec).filter(Boolean);
   const avg = durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length / 60 : 0;
+  // Match flags and concede events are separate datasets: count the matches that
+  // were marked as conceded for these cards, and keep the event total distinct.
+  const flagged = matches.filter(m => m.safety_concede).length;
   const cards = [
     ['Matches', o.total], ['Win rate', o.rate + '%'], ['Won / lost', o.won + ' / ' + o.lost],
-    ['Avg match', fmt(avg) + ' min'], ['Safety concedes', concedes.length],
-    ['Concede rate', pct(concedes.length, o.total) + '%'], ['Play time', fmt(durations.reduce((a,b)=>a+b,0)/3600) + ' h'],
+    ['Avg match', fmt(avg) + ' min'], ['Safety concedes', flagged],
+    ['Concede rate', pct(flagged, o.total) + '%'], ['Play time', fmt(durations.reduce((a,b)=>a+b,0)/3600) + ' h'],
   ];
+  if (DATA.show.concedes) cards.push(['Concede events', concedes.length]);
   $('kpis').innerHTML = cards.map(([l, n]) => `<div class="kpi"><div class="n">${n}</div><div class="l">${l}</div></div>`).join('');
 }
 
-function barChart(target, rows, labelKey, valueKey, colour) {
+function barChart(target, rows, labelKey, valueKey, colour, suffix = '') {
   if (!rows.length) { $(target).innerHTML = '<div class="empty">no data in range</div>'; return; }
   const w = 560, h = 200, pad = 30;
   const max = Math.max(...rows.map(r => r[valueKey]), 1);
@@ -393,8 +399,8 @@ function barChart(target, rows, labelKey, valueKey, colour) {
     const x = pad + i * ((w - pad * 2) / rows.length) + 4;
     const bh = (h - pad * 2) * (r[valueKey] / max);
     return `<rect x="${x}" y="${h - pad - bh}" width="${bw}" height="${bh}" fill="${colour}" rx="3"></rect>
-      <text x="${x + bw / 2}" y="${h - pad + 14}" font-size="10" fill="#9aa0aa" text-anchor="middle">${r[labelKey]}</text>
-      <text x="${x + bw / 2}" y="${h - pad - bh - 4}" font-size="10" fill="#e8eaed" text-anchor="middle">${r[valueKey]}</text>`;
+      <text x="${x + bw / 2}" y="${h - pad + 14}" font-size="10" fill="#9aa0aa" text-anchor="middle">${esc(r[labelKey])}</text>
+      <text x="${x + bw / 2}" y="${h - pad - bh - 4}" font-size="10" fill="#e8eaed" text-anchor="middle">${r[valueKey]}${suffix}</text>`;
   }).join('');
   $(target).innerHTML = `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}">${bars}</svg>`;
 }
@@ -415,7 +421,9 @@ function dayChart(matches) {
   if (!rows.length) { $('chart-day').innerHTML = '<div class="empty">no data in range</div>'; return; }
   const w = 560, h = 200, pad = 30, n = rows.length;
   const max = Math.max(...rows.map(r => r.won + r.lost), 1);
-  const slot = (w - pad * 2) / n, bw = Math.min(28, slot - 6);
+  // Retained history can have more days than there is horizontal room; the
+  // width must stay positive even when the per-day slot is tiny.
+  const slot = (w - pad * 2) / n, bw = Math.max(2, Math.min(28, slot - 6));
   const bars = rows.map((r, i) => {
     const x = pad + i * slot + 3;
     const total = r.won + r.lost;
@@ -423,7 +431,7 @@ function dayChart(matches) {
     const winH = total ? bh * (r.won / total) : 0;
     return `<rect x="${x}" y="${h - pad - bh}" width="${bw}" height="${bh}" fill="#e74c3c" rx="2"></rect>
       <rect x="${x}" y="${h - pad - winH}" width="${bw}" height="${winH}" fill="#2ecc71" rx="2"></rect>
-      <text x="${x + bw / 2}" y="${h - pad + 14}" font-size="9" fill="#9aa0aa" text-anchor="middle">${r.day.slice(5)}</text>`;
+      <text x="${x + bw / 2}" y="${h - pad + 14}" font-size="9" fill="#9aa0aa" text-anchor="middle">${esc(r.day.slice(5))}</text>`;
   }).join('');
   $( 'chart-day' ).innerHTML = `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}">${bars}</svg>
     <div class="sub">green = wins, red = losses</div>`;
@@ -460,10 +468,10 @@ function renderMatches(rows) {
   }).join('') + '</tr></thead><tbody>' + matchRows.map(m => {
     const cls = m.result === 'won' ? 'win' : m.result === 'lost' ? 'loss' : '';
     const mins = m.duration_sec ? fmt(m.duration_sec / 60) : '-';
-    return `<tr><td>${(m.ts || '').replace('T', ' ').slice(0, 16)}</td><td>${m.mode || ''}</td>
-      <td>${m.deck || ''}</td><td>${m.opponent_deck || ''}</td>
+    return `<tr><td>${esc((m.ts || '').replace('T', ' ').slice(0, 16))}</td><td>${esc(m.mode)}</td>
+      <td>${esc(m.deck)}</td><td>${esc(m.opponent_deck)}</td>
       <td>${m.on_play === true ? 'play' : m.on_play === false ? 'draw' : '-'}</td><td class="num">${mins}</td>
-      <td class="${cls}">${m.result || ''}</td><td>${m.safety_concede ? 'yes' : ''}</td></tr>`;
+      <td class="${cls}">${esc(m.result)}</td><td>${m.safety_concede ? 'yes' : ''}</td></tr>`;
   }).join('') + '</tbody>';
   $('match-count').textContent = `(${matchRows.length})`;
   document.querySelectorAll('#match-table th').forEach(th => {
@@ -482,7 +490,7 @@ function cardNames(cards) {
     counts[name] = (counts[name] || 0) + 1;
   });
   const names = Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  return names.map(([n, c]) => (c > 1 ? `${n} x${c}` : n)).join(', ') || '-';
+  return names.map(([n, c]) => esc(c > 1 ? `${n} x${c}` : n)).join(', ') || '-';
 }
 
 function cardsCell(r) {
@@ -516,8 +524,8 @@ function renderConcedes(rows) {
     const [k, label] = h.split(':');
     return `<th data-k="${k}">${label}</th>`;
   }).join('') + '</tr></thead><tbody>' + list.map(r => `
-    <tr><td>${(r.ts || '').replace('T', ' ').slice(0, 16)}</td><td>${r.reason || ''}</td>
-    <td>${r.deck || ''}</td><td>${r.opponent_deck || ''}</td>
+    <tr><td>${esc((r.ts || '').replace('T', ' ').slice(0, 16))}</td><td>${esc(r.reason)}</td>
+    <td>${esc(r.deck)}</td><td>${esc(r.opponent_deck)}</td>
     <td class="num">${(r.hand || []).length}</td><td class="num">${(r.battlefield || []).length}</td>
     <td class="num">${(r.opponent_battlefield || []).length}</td>
     <td>${r.target_in_progress ? 'yes' : ''}</td><td>${r.choice_on_stack ? 'yes' : ''}</td>
@@ -541,7 +549,7 @@ function renderConcedes(rows) {
   $('concede-summary').innerHTML = `<div class="sub" style="margin-bottom:8px">
     ${list.length} event(s) &middot; avg hand ${fmt(avgHand)} &middot;
     ${withTarget} with a target prompt &middot; ${withChoice} with a choice prompt</div>
-    <div>${reasons.map(([r, c]) => `<span class="chip">${r}: ${c}</span>`).join(' ')}</div>`;
+    <div>${reasons.map(([r, c]) => `<span class="chip">${esc(r)}: ${c}</span>`).join(' ')}</div>`;
 }
 
 function normOpp(value) {
@@ -598,7 +606,7 @@ function renderMatchup(rows) {
   const head = '<thead><tr><th>Your deck vs their colours</th>' +
     matrix.opp.map(o => {
       const n = matrix.own.reduce((sum, d) => sum + ((matrix.cells[d][o] || {}).n || 0), 0);
-      return `<th class="num">${o}<div class="sub">${n}</div></th>`;
+      return `<th class="num">${esc(o)}<div class="sub">${n}</div></th>`;
     }).join('') + '</tr></thead>';
   const body = matrix.own.map(d => {
     const cellsHtml = matrix.opp.map(o => {
@@ -622,7 +630,7 @@ function renderMatchup(rows) {
     const won = totals.filter(r => r.result === 'won').length;
     const lost = totals.filter(r => r.result === 'lost').length;
     const rate = (won + lost) ? Math.round(won / (won + lost) * 100) : 0;
-    return `<tr><td><b>${d}</b><div class="sub">${won}W/${lost}L ${rate}%</div></td>${cellsHtml}</tr>`;
+    return `<tr><td><b>${esc(d)}</b><div class="sub">${won}W/${lost}L ${rate}%</div></td>${cellsHtml}</tr>`;
   }).join('');
   $('matchup-table').innerHTML = head + '<tbody>' + body + '</tbody>';
   $('matchup-note').textContent =
@@ -671,7 +679,7 @@ function renderLengths(rows) {
     byDeck[d].push(r.duration_sec / 60);
   });
   const line = (label, values) =>
-    `<tr><td>${label}</td><td class="num">${values.length}</td>
+    `<tr><td>${esc(label)}</td><td class="num">${values.length}</td>
      <td class="num">${fmt(values.reduce((a, b) => a + b, 0) / values.length)}m</td>
      <td class="num">${fmt(median(values))}m</td></tr>`;
   const rowsHtml = [line('all matches', all)];
@@ -685,7 +693,7 @@ function renderAll() {
   const { matches, concedes } = filtered();
   kpis(matches, concedes);
   dayChart(matches);
-  barChart('chart-deck', deckRows(matches).slice(0, 12), 'deck', 'won', '#4aa3ff');
+  barChart('chart-deck', deckRows(matches).slice(0, 12), 'deck', 'rate', '#4aa3ff', '%');
   renderMatchup(matches);
   renderOpenings(matches);
   renderLengths(matches);
@@ -701,8 +709,11 @@ function init() {
   if (!DATA.show.concedes) { $('concedes-section').style.display = 'none'; }
   const dates = [...DATA.matches, ...DATA.concedes].map(r => (r.ts || '').slice(0, 10)).filter(Boolean).sort();
   if (dates.length) { $('from').value = DATA.range.from || dates[0]; $('to').value = DATA.range.to || dates[dates.length - 1]; }
-  fillSelect('mode', unique(DATA.matches, 'mode'));
-  fillSelect('deck', unique(DATA.matches, 'deck'));
+  // Filters cover every dataset on the page, so a concedes-only export still
+  // offers the modes and decks that appear in its records.
+  const allRows = [...DATA.matches, ...DATA.concedes];
+  fillSelect('mode', unique(allRows, 'mode'));
+  fillSelect('deck', unique(allRows, 'deck'));
   ['from', 'to', 'mode', 'deck'].forEach(id => $(id).addEventListener('change', renderAll));
   $('matchup-metric').addEventListener('change', () => renderMatchup(filtered().matches));
   $('reset').onclick = () => {
@@ -746,10 +757,17 @@ def build_report(since: date | None = None, until: date | None = None,
             "concedes": summarise_concedes(concedes),
         },
     }
+    # Keep recorded labels from closing the inline <script> (or being read as
+    # markup): the JSON is data, not HTML, so escape the characters that change
+    # how a browser parses it. \u003c and friends decode back to the same text in JS.
+    data = (json.dumps(payload, ensure_ascii=False)
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("&", "\\u0026"))
     return (_TEMPLATE
             .replace("__RANGE__", label)
             .replace("__GENERATED__", payload["generated"])
-            .replace("__DATA__", json.dumps(payload, ensure_ascii=False)))
+            .replace("__DATA__", data))
 
 
 def _range_label(since: date | None, until: date | None) -> str:
