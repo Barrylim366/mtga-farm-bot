@@ -19,6 +19,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -55,6 +56,10 @@ class StaleStateTest(unittest.TestCase):
     def setUp(self):
         self.c = make_controller()
         self.addCleanup(lambda: os.path.exists(self.c._log_path) and os.unlink(self.c._log_path))
+        # Stale recovery would otherwise start the real queue thread in these
+        # pure-logic tests; the targeted tests below assert the call themselves.
+        self.c.start_queueing = Mock()
+        self.c.check_play_time_limit = Mock(return_value=False)
 
     def test_a_fresh_log_still_reports_in_game(self):
         self.c._state_tracker.push_line(IN_GAME_LINE)
@@ -79,6 +84,49 @@ class StaleStateTest(unittest.TestCase):
         self.c._state_tracker.push_line('"toSceneName": "HomePage"')
         age_log(self.c, Controller.STALE_STATE_SECONDS + 60)
         self.assertEqual(self.c._get_state_from_log(), BotState.HOME)
+
+    def test_a_stale_match_restarts_an_idle_queue_loop(self):
+        self.c._state_tracker.push_line(IN_GAME_LINE)
+        age_log(self.c, Controller.STALE_STATE_SECONDS + 60)
+        self.c.check_play_time_limit = Mock(return_value=False)
+        self.c.start_queueing = Mock()
+        self.assertEqual(self.c._get_state_from_log(), BotState.UNKNOWN)
+        self.c.start_queueing.assert_called_once_with()
+
+    def test_a_fresh_match_does_not_restart_queueing(self):
+        self.c._state_tracker.push_line(IN_GAME_LINE)
+        age_log(self.c, 5)
+        self.c.check_play_time_limit = Mock(return_value=False)
+        self.c.start_queueing = Mock()
+        self.assertEqual(self.c._get_state_from_log(), BotState.IN_GAME)
+        self.c.start_queueing.assert_not_called()
+
+    def test_stop_prevents_stale_recovery(self):
+        self.c._state_tracker.push_line(IN_GAME_LINE)
+        age_log(self.c, Controller.STALE_STATE_SECONDS + 60)
+        self.c._stop_requested = True
+        self.c.check_play_time_limit = Mock(return_value=False)
+        self.c.start_queueing = Mock()
+        self.assertEqual(self.c._get_state_from_log(), BotState.UNKNOWN)
+        self.c.start_queueing.assert_not_called()
+
+    def test_a_live_queue_loop_is_not_duplicated(self):
+        self.c._state_tracker.push_line(IN_GAME_LINE)
+        age_log(self.c, Controller.STALE_STATE_SECONDS + 60)
+        self.c._queue_spam_thread = SimpleNamespace(is_alive=lambda: True)
+        self.c.check_play_time_limit = Mock(return_value=False)
+        self.c.start_queueing = Mock()
+        self.assertEqual(self.c._get_state_from_log(), BotState.UNKNOWN)
+        self.c.start_queueing.assert_not_called()
+
+    def test_stale_recovery_is_throttled(self):
+        self.c._state_tracker.push_line(IN_GAME_LINE)
+        age_log(self.c, Controller.STALE_STATE_SECONDS + 60)
+        self.c.check_play_time_limit = Mock(return_value=False)
+        self.c.start_queueing = Mock()
+        self.c._get_state_from_log()
+        self.c._get_state_from_log()
+        self.c.start_queueing.assert_called_once_with()
 
 
 class CachedRegionAgeTest(unittest.TestCase):
@@ -143,6 +191,26 @@ class CachedRegionAgeTest(unittest.TestCase):
             last_detection_result=None,
         )
         self.assertIsNone(self.c._ensure_arena_region())
+
+
+class HomeFallbackAgeTest(unittest.TestCase):
+    def setUp(self):
+        self.c = make_controller()
+        self.addCleanup(lambda: os.path.exists(self.c._log_path) and os.unlink(self.c._log_path))
+        self.c._dismiss_reward_popup = Mock(return_value=False)
+        self.c._ensure_arena_region = Mock(return_value=None)
+        self.c._get_ui_action_arena_region = Mock(return_value=None)
+        self.c._click_abs = Mock()
+        self.c._last_good_arena_region = (579, 74, 1920, 1080)
+        self.c._last_good_arena_region_ts = time.time() - (
+            Controller.CACHED_REGION_MAX_AGE_SECONDS + 1
+        )
+
+    def test_an_expired_cached_region_is_not_restored_or_clicked(self):
+        # _ensure_arena_region refused the cache; the Home fallback must not put
+        # the same old rectangle back and click it.
+        self.assertFalse(self.c._navigate_to_home())
+        self.c._click_abs.assert_not_called()
 
 
 if __name__ == "__main__":

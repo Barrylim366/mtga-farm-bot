@@ -1398,12 +1398,14 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         if state != BotState.UNKNOWN:
             if state == BotState.IN_GAME and self._state_is_stale():
                 self._note_stale_state()
+                self._recover_from_stale_match_state()
                 return BotState.UNKNOWN
             return state
         tail = self._read_log_tail(self._log_path, max_bytes=250000)
         derived = get_state_from_playerlog(tail)
         if derived == BotState.IN_GAME and self._state_is_stale():
             self._note_stale_state()
+            self._recover_from_stale_match_state()
             return BotState.UNKNOWN
         return derived
 
@@ -1419,6 +1421,35 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
             f"(threshold {self.STALE_STATE_SECONDS:.0f}s); treating the logged IN_GAME state as "
             "UNKNOWN so queue/home recovery can run."
         )
+
+    def _recover_from_stale_match_state(self) -> None:
+        """Restart queueing when a phantom IN_GAME state stopped the queue loop.
+
+        A real match keeps writing Player.log; the tracker can still report
+        IN_GAME long after the client went quiet. The queue loop stops as soon as
+        it sees IN_GAME (it must not click over a match), so if that loop has
+        already exited nothing else would ever call start_queueing again. The
+        normal queue/home navigation then repairs the screen. start_queueing
+        itself refuses while a loop is alive, so a live loop is never duplicated.
+        """
+        if self._stop_requested or self.check_play_time_limit():
+            return
+        thread = self._queue_spam_thread
+        if thread is not None and thread.is_alive():
+            return
+        now = time.time()
+        if (now - float(getattr(self, "_stale_recovery_ts", 0.0))) < 30.0:
+            # start_queueing reads this state again before it starts; the throttle
+            # keeps that nested read from re-entering recovery.
+            return
+        self._stale_recovery_ts = now
+        bot_logger.log_info(
+            "STALE_MATCH_STATE: restarting queueing so queue/home recovery can run."
+        )
+        try:
+            self.start_queueing()
+        except Exception as exc:
+            bot_logger.log_error(f"STALE_MATCH_STATE: could not restart queueing: {exc}")
 
     def _playerlog_age_seconds(self) -> float | None:
         """Seconds since Player.log was last written, or None when unreadable."""
@@ -4579,7 +4610,9 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
             last_det = getattr(self._arena_region_provider, "last_detection_result", None)
             code = getattr(last_det, "code", None)
             if code not in {"window_wrong_size", "window_off_screen", "window_mixed_scaling", "window_left_of_primary"}:
-                arena = self._arena_region or self._last_good_arena_region
+                cached = self._arena_region or self._last_good_arena_region
+                if cached is not None and self._cached_arena_region_is_fresh():
+                    arena = cached
         if arena is None:
             arena = self._ensure_arena_region(force_reacquire=True)
         if arena is None:

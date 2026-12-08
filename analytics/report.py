@@ -438,7 +438,7 @@ function dayChart(matches) {
 }
 
 function deckRows(matches) {
-  const by = {};
+  const by = Object.create(null);
   matches.forEach(m => {
     const deck = m.deck || 'unknown';
     by[deck] = by[deck] || { deck, won: 0, lost: 0 };
@@ -566,13 +566,13 @@ function median(values) {
 }
 
 function matchupMatrix(rows) {
-  const cells = {};
+  const cells = Object.create(null);
   const opps = new Set();
   rows.forEach(r => {
     const own = r.deck || '?';
     const opp = normOpp(r.opponent_deck);
     opps.add(opp);
-    cells[own] = cells[own] || {};
+    cells[own] = cells[own] || Object.create(null);
     const cell = cells[own][opp] = cells[own][opp] || { n: 0, won: 0, lost: 0, dur: 0, durN: 0, concedes: 0 };
     cell.n++;
     if (r.result === 'won') cell.won++;
@@ -671,7 +671,7 @@ function renderLengths(rows) {
     byResult[r.result] = byResult[r.result] || [];
     byResult[r.result].push(r.duration_sec / 60);
   });
-  const byDeck = {};
+  const byDeck = Object.create(null);
   rows.forEach(r => {
     if (!r.duration_sec) return;
     const d = r.deck || '?';

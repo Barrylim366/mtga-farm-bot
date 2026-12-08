@@ -79,6 +79,17 @@ class ReportTest(unittest.TestCase):
         self.assertIn("const pct = (part, total) =>", html)
         self.assertNotIn("const pct = (a, b) => (a + b)", html)
 
+    def test_deck_keyed_dictionaries_are_prototype_free(self):
+        # A deck literally named "constructor" must be a key, not Object.prototype.
+        html = report.build_report(dataset="matches")
+        for marker in (
+            "const by = Object.create(null);",
+            "const cells = Object.create(null);",
+            "cells[own] = cells[own] || Object.create(null);",
+            "const byDeck = Object.create(null);",
+        ):
+            self.assertIn(marker, html)
+
     def test_recorded_labels_cannot_close_the_embedded_script(self):
         _seed([match(deck="</script><b>not markup</b>")])
         html = report.build_report(dataset="matches")
