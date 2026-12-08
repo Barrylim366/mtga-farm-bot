@@ -4605,8 +4605,10 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
             if attempt < 2:
                 time.sleep(0.5)
         if reached:
+            # A verified Home click confirms the click landed, not that the
+            # rectangle was freshly detected; leave the age timestamp alone so
+            # the cache still expires on schedule.
             self._arena_region = arena
-            self._remember_arena_region(arena)
             bot_logger.log_info("Quest refresh: reached Home (verified tab + Play button).")
         else:
             bot_logger.log_info("Quest refresh: Home click did not verify; will retry.")
