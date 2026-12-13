@@ -374,7 +374,33 @@ function outcome(rows) {
   return { won, lost, total: rows.length, rate: pct(won, won + lost) };
 }
 
+function concedeKpis(concedes) {
+  // A concedes-only export carries no match rows, so match totals, win rate and
+  // a concede *rate* cannot be known here. Show what the events themselves say
+  // rather than a row of zeros next to a non-zero event count.
+  const byReason = {};
+  concedes.forEach(r => { const k = r.reason || 'unknown'; byReason[k] = (byReason[k] || 0) + 1; });
+  const top = Object.entries(byReason).sort((a, b) => b[1] - a[1])[0];
+  const days = new Set(concedes.map(r => (r.ts || '').slice(0, 10)).filter(Boolean)).size;
+  const avgHand = concedes.length
+    ? concedes.reduce((a, r) => a + (r.hand || []).length, 0) / concedes.length : 0;
+  return [
+    ['Concede events', concedes.length],
+    ['Days', days],
+    ['Per day', days ? fmt(concedes.length / days) : '0'],
+    ['With target prompt', concedes.filter(r => r.target_in_progress).length],
+    ['With choice prompt', concedes.filter(r => r.choice_on_stack).length],
+    ['Avg hand', fmt(avgHand)],
+    [top ? `Top reason: ${esc(top[0])}` : 'Top reason', top ? top[1] : '-'],
+  ];
+}
+
 function kpis(matches, concedes) {
+  if (!DATA.show.matches) {
+    const cards = concedeKpis(concedes);
+    $('kpis').innerHTML = cards.map(([l, n]) => `<div class="kpi"><div class="n">${n}</div><div class="l">${l}</div></div>`).join('');
+    return;
+  }
   const o = outcome(matches);
   const durations = matches.map(m => m.duration_sec).filter(Boolean);
   const avg = durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length / 60 : 0;

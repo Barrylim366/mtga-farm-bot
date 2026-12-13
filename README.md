@@ -739,6 +739,11 @@ win rate and average length for each), and a sortable concede table with expanda
 card lists. Every section filters live by date range, mode and deck. Reports
 are written to `runtime/analytics/reports/` and opened automatically.
 
+A **Concedes** report contains no match rows, so it cannot know a win rate or a
+concede *rate*. Its KPI cards describe the events instead: count, days covered,
+events per day, how many had a target or choice prompt pending, average hand size,
+and the most common reason. Use **Both** to see the concede rate against matches.
+
 ## Architecture
 
 The codebase is split into clearly separated layers:
