@@ -114,10 +114,25 @@ class DecisionWatchdog:
             self.pending.last_progress_at = self.clock()
             self.reason = "concession failed; resumed gameplay"
 
+    @staticmethod
+    def _is_shared_notice(msg, seat):
+        """A PromptReq sent to both seats is a notice, not a choice for us.
+
+        MTGA sends them around the mulligan (promptId 36/37) to every seat,
+        while ``decisionPlayer`` is the opponent. Counting one as a local
+        decision let a slow opponent mulligan run our 30 s stall watchdog
+        out: 22 of 162 safety concedes (25 Nov - 12 Dec) were games we
+        conceded before turn 1 for that reason alone.
+        """
+        seats = msg.get("systemSeatIds") or []
+        return (msg.get("type") == "GREMessageType_PromptReq"
+                and any(s != seat for s in seats))
+
     def observe_requests(self, payload, match_id, seat, turn):
         if not match_id or seat is None:
             return
-        messages = payload.get("greToClientEvent", {}).get("greToClientMessages", [])
+        messages = [m for m in payload.get("greToClientEvent", {}).get("greToClientMessages", [])
+                    if not self._is_shared_notice(m, seat)]
         local_requests = any(seat in (m.get("systemSeatIds") or []) and
                              str(m.get("type", "")).startswith("GREMessageType_") and
                              str(m.get("type", "")).endswith("Req") for m in messages)

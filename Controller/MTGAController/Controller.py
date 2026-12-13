@@ -214,6 +214,7 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         self.__decision_recovery_generation = 0
         self.__assign_damage_execution_thread = None
         self.__assign_damage_in_progress = False
+        self.__assign_damage_step = None
         self.__mulligan_execution_thread = None
         self.__mulligan_decision_armed = False
         self.__inactivity_timer = None
@@ -11436,6 +11437,9 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         runtime_status.set_mode("in_game", bot_state=str(self._get_state_from_log()))
         button_img = os.path.join(self._buttons_dir(), "assign_damage_done.png")
         try:
+            if self.__assign_damage_step is None:
+                # The request can arrive before its turn info; pin the step now.
+                self.__assign_damage_step = self.__current_assign_damage_step()
             if not self._is_assign_damage_step_active():
                 bot_logger.log_info("ASSIGN_DAMAGE_DONE aborted: combat damage step no longer active.")
                 return
@@ -11531,9 +11535,29 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
     def _is_assign_damage_step_active(self) -> bool:
         try:
             turn_info = self.updated_game_state.get_turn_info() or {}
-            return str(turn_info.get("step") or "") == "Step_CombatDamage"
+            step = str(turn_info.get("step") or "")
         except Exception:
             return False
+        # First strike / double strike asks for an assignment in its own step.
+        # Accepting only Step_CombatDamage aborted the handler there, and the
+        # open AssignDamageReq ran into the stall concede: 10 of 162 safety
+        # concedes (25 Nov - 12 Dec), all ahead on life.
+        if step not in self._ASSIGN_DAMAGE_STEPS:
+            return False
+        # Done is confirmed by the step moving on. First strike moves on to
+        # Step_CombatDamage, which is itself a damage step, so once the
+        # handler knows its step only that step counts as still open.
+        armed_step = self.__assign_damage_step
+        return armed_step is None or step == armed_step
+
+    _ASSIGN_DAMAGE_STEPS = ("Step_CombatDamage", "Step_FirstStrikeDamage")
+
+    def __current_assign_damage_step(self):
+        try:
+            step = str((self.updated_game_state.get_turn_info() or {}).get("step") or "")
+        except Exception:
+            return None
+        return step if step in self._ASSIGN_DAMAGE_STEPS else None
 
     def __should_pause_for_assign_damage(self) -> bool:
         return bool(self.__assign_damage_in_progress and self._is_assign_damage_step_active())
@@ -11575,6 +11599,7 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         if self.__assign_damage_in_progress:
             bot_logger.log_info(f"ASSIGN_DAMAGE_CLEAR: {reason}")
         self.__assign_damage_in_progress = False
+        self.__assign_damage_step = None
 
     def __run_assign_damage_done(self) -> None:
         self.__assign_damage_execution_thread = None
@@ -11818,6 +11843,7 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         self.__select_n_token_counter += 1
         self.__pending_card_prompt = None
         self.__assign_damage_in_progress = False
+        self.__assign_damage_step = None
         self.__mulligan_decision_armed = False
         self.__end_declare_blocks_pause()
         payload = {"greToClientEvent": {"greToClientMessages": [message]}}
@@ -13180,6 +13206,7 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
             runtime_status.set_mode("in_game", bot_state=str(current_state))
             if not self.__assign_damage_in_progress:
                 self.__assign_damage_in_progress = True
+                self.__assign_damage_step = self.__current_assign_damage_step()
                 self.__assign_damage_execution_thread = self._input_timer(1.0, self.__run_assign_damage_done)
                 self.__assign_damage_execution_thread.start()
                 bot_logger.log_info("ASSIGN_DAMAGE_ARMED: scheduled assign damage done handler")
@@ -21269,7 +21296,7 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         runtime_status.touch_playerlog_event(state=str(self._get_state_from_log()), turn_info=turn_info_dict)
         runtime_status.set_mode("in_game", bot_state=str(self._get_state_from_log()), turn_info=turn_info_dict or {})
         if self.__assign_damage_in_progress and not self._is_assign_damage_step_active():
-            self.__clear_assign_damage_state("left Step_CombatDamage")
+            self.__clear_assign_damage_state("left the combat damage step")
         is_complete = self.updated_game_state.is_complete()
         pending_count = self.updated_game_state.get_pending_message_count()
         stack_count = self.updated_game_state.get_zone_object_count("ZoneType_Stack")

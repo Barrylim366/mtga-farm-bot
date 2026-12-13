@@ -221,7 +221,14 @@ confirmed progress on a decision Arena is waiting for it to complete**. This
 covers normal play, mulligans, attacks, blocks, targets, costs, and other choices.
 Requests addressed to the bot and Arena's local decision timers establish whose
 decision it is, even when the priority fields disagree. Waiting for the opponent
-does not count as a bot stall.
+does not count as a bot stall. That includes the prompt Arena sends to **both**
+players while the opponent decides on a mulligan: it is a notice, not a choice
+for the bot, so a slow opponent mulligan no longer concedes a game before turn 1.
+
+Damage assignment is answered in the first-strike damage step as well as the
+regular one. Before, only the regular step was recognised, so a first-strike or
+double-strike creature that had to split damage left the request open until the
+watchdog conceded.
 
 Accepted partial progress, such as assigning another blocker or selecting another
 required target, restarts the countdown. Repeated clicks, duplicate requests,
