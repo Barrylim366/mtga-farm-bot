@@ -48,6 +48,28 @@ class DecisionWatchdogTest(unittest.TestCase):
         self.assertEqual(self.w.describe()["age_sec"], 30)
         self.assertEqual(self.w.pending.kind, "blockers")
 
+    def test_the_last_local_request_is_kept_for_the_data_log(self):
+        self.request("ActionsAvailableReq", {"actions": [{"instanceId": 5}]}, msg_id=7)
+        self.assertEqual(self.w.last_local_request["msgId"], 7)
+        # Priority still has no replayable request: the resume path depends on it.
+        self.assertIsNone(self.w.pending.request)
+        self.request("SelectNReq", {"sourceId": 9}, msg_id=8)
+        self.assertEqual(self.w.last_local_request["msgId"], 8)
+
+    def test_an_opponent_request_does_not_replace_ours(self):
+        self.request("SelectNReq", {"sourceId": 9}, msg_id=8)
+        self.request("SelectNReq", {"sourceId": 9}, seat=2, msg_id=9)
+        self.assertEqual(self.w.last_local_request["msgId"], 8)
+
+    def test_the_last_local_request_is_forgotten_with_the_match(self):
+        self.request("SelectNReq", msg_id=8)
+        self.w.observe_requests({"greToClientEvent": {"greToClientMessages": []}},
+                                "other-match", 1, self.state["turnInfo"])
+        self.assertIsNone(self.w.last_local_request)
+        self.request("SelectNReq", msg_id=9)
+        self.w.reset("bot stopped")
+        self.assertIsNone(self.w.last_local_request)
+
     def test_each_explicit_decision_overrides_stale_opponent_priority(self):
         for short in (*REQUESTS, "OptionalActionReq"):
             with self.subTest(short=short):

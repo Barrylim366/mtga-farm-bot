@@ -51,6 +51,10 @@ class DecisionWatchdog:
         self._request_state_id = -1
         self._local_timer = None
         self._opponent_request_scope = None
+        # The last request addressed to our seat, of any kind, for the data log
+        # only. ``pending.request`` drives the post-concession resume and is not
+        # set for priority, so it cannot double as this.
+        self.last_local_request = None
 
     def clear(self, reason="decision completed"):
         self.pending = None
@@ -65,6 +69,7 @@ class DecisionWatchdog:
         self._request_state_id = -1
         self._local_timer = None
         self._opponent_request_scope = None
+        self.last_local_request = None
 
     def _scope(self, match_id, turn):
         scope = (turn.get("turnNumber"), turn.get("phase"), turn.get("step"))
@@ -76,6 +81,7 @@ class DecisionWatchdog:
             self._request_state_id = -1
             self._opponent_request_scope = None
             self._local_timer = None
+            self.last_local_request = None
         if self.scope is not None and scope != self.scope:
             self.clear("turn or phase advanced")
             self._local_timer = None
@@ -165,6 +171,7 @@ class DecisionWatchdog:
                 continue
             self._scope(match_id, turn)
             self._opponent_request_scope = None
+            self.last_local_request = deepcopy(msg)
             state_id = msg.get("gameStateId")
             if isinstance(state_id, int):
                 self._request_state_id = max(self._request_state_id, state_id)

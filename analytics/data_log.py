@@ -35,10 +35,42 @@ that moment::
      "hand": [...], "outside_hand": [...], "top_revealed": false,
      "battlefield": [...], "opponent_battlefield": [...],
      "stack": [...], "opponent_stack": [...],
-     "target_in_progress": false, "choice_on_stack": false}
+     "target_in_progress": false, "choice_on_stack": false,
+     "schema": 2, "my_seat": 1,
+     "prompt": {"decision": "select_n", "evidence": "local SelectNReq",
+                "reason": "...", "age_sec": 30.0},
+     "turn": {"turn_number": 7, "phase": "Phase_Main1", "step": null,
+              "active_player": 1, "priority_player": 1, "decision_player": 1},
+     "life": {"me": 14, "opponent": 9},
+     "pending_request": {"type": "SelectNReq", "msg_id": 140, "game_state_id": 100,
+                         "prompt_id": 10, "body": {...}, "objects": {"291": {...}}}}
 
-Card entries are ``{"grp_id": 94126, "name": "Temple of Enlightenment"}``; a card
-missing from the local database keeps its grpId and gets ``"name": null``.
+Schema 3 (also 2026-12-16) breaks "outside the hand" down per zone, for both
+players (the opponent's keys are prefixed ``opponent_``)::
+
+     "game_state_id": 101,
+     "zones": {"graveyard": [...], "exile": [...],
+               "library_known": [{..., "position": 0, "visibility": "Public"}],
+               "revealed": [...], "pending": [{..., "seat": 1}], "command": [...],
+               "opponent_graveyard": [...], ...},
+     "zone_counts": {"hand": 3, "library": 41, "graveyard": 6, "exile": 0,
+                     "battlefield": 9, "opponent_hand": 4, ...},
+     "castable": [{..., "zone": "graveyard", "can": ["Cast"]}, ...]}
+
+``castable`` is Arena's own list of what our seat may do right now (mana
+abilities left out), from any zone; zone entries carry the same ``"can"`` list.
+``library_known`` holds only library cards someone can see -- a revealed or
+looked-at card -- with position 0 the top. ``pending`` holds what is mid-cast.
+``outside_hand`` (graveyard + exile, unsplit) is kept for older reports.
+
+The fields from ``schema`` on were added on 2026-12-16; older lines lack them.
+Join a line to its screenshot in ``runtime/concedes/*/incident.json`` by match_id.
+
+Card entries are ``{"grp_id": 94126, "name": "Temple of Enlightenment",
+"instance_id": 312}``; a card missing from the local database keeps its grpId and
+gets ``"name": null``. Abilities on the stack add ``"kind": "ability"`` and
+``"source_grp_id"`` and are named after their source card; tokens add
+``"kind": "token"`` and are named from their subtypes and stats.
 Opponent decks are inferred from the colours of the cards actually seen -- Arena
 does not publish the opponent's decklist, so the field is labelled "inferred".
 """
@@ -225,6 +257,61 @@ def card_label(grp_id) -> dict:
     return {"grp_id": key, "name": _CARD_NAME_CACHE[key]}
 
 
+def _value(field):
+    """Arena writes power/toughness as {"value": 3}; older payloads as a bare int."""
+    if isinstance(field, dict):
+        field = field.get("value")
+    return field if isinstance(field, int) else None
+
+
+def _token_name(obj: dict) -> str:
+    """"Cat token 1/1" from the token's own subtypes and stats.
+
+    Tokens are not in the local card database and their ``name`` field is a
+    localisation number, but every token object carries its subtypes and stats.
+    """
+    subtypes = [str(s).replace("SubType_", "") for s in obj.get("subtypes") or []]
+    if not subtypes:
+        subtypes = [str(t).replace("CardType_", "") for t in obj.get("cardTypes") or []]
+    label = " ".join(subtypes) or "Unknown"
+    power, toughness = _value(obj.get("power")), _value(obj.get("toughness"))
+    stats = f" {power}/{toughness}" if power is not None and toughness is not None else ""
+    return f"{label} token{stats}"
+
+
+def object_label(obj: dict) -> dict:
+    """A card entry for one game object, naming abilities and tokens too.
+
+    * Cards: ``{"grp_id", "name", "instance_id"}`` as before.
+    * Abilities on the stack (``GameObjectType_Ability``): ``grpId`` is an ability
+      id the card database does not know -- every opponent stack entry recorded
+      6-16 Dec came out unnamed for that reason. They are named after the card
+      in ``objectSourceGrpId``: ``"Ajani's Pridemate (ability)"``.
+    * Tokens: named from their subtypes and stats, plus the source card.
+    """
+    entry = card_label(obj.get("grpId"))
+    try:
+        entry["instance_id"] = int(obj["instanceId"])
+    except (KeyError, TypeError, ValueError):
+        entry["instance_id"] = None
+    kind = str(obj.get("type") or "")
+    source = card_label(obj.get("objectSourceGrpId")) if obj.get("objectSourceGrpId") else None
+    if kind == "GameObjectType_Ability":
+        entry["kind"] = "ability"
+        if source and source["grp_id"] is not None:
+            entry["source_grp_id"] = source["grp_id"]
+            entry["name"] = f"{source['name']} (ability)" if source["name"] else None
+    elif kind == "GameObjectType_Token":
+        entry["kind"] = "token"
+        if not entry["name"]:
+            entry["name"] = _token_name(obj)
+        if source and source["grp_id"] is not None:
+            entry["source_grp_id"] = source["grp_id"]
+            if source["name"]:
+                entry["name"] += f" (from {source['name']})"
+    return entry
+
+
 def _object_index(state) -> dict:
     index = {}
     try:
@@ -269,7 +356,7 @@ def _zone_cards(state, zone_type: str, seat, index: dict) -> list[dict]:
                     continue
             except (TypeError, ValueError):
                 pass
-        cards.append(card_label(obj.get("grpId")))
+        cards.append(object_label(obj))
         if len(cards) >= _MAX_CARDS_PER_ZONE:
             break
     return cards
@@ -309,6 +396,145 @@ def _top_of_library_revealed(state, seat) -> bool:
         return False
 
 
+# Zones broken out individually (schema 3). Hand, battlefield and stack keep
+# their own top-level fields; limbo, sideboard and suppressed are noise for
+# stall analysis (limbo alone holds every card that ever left play).
+_ZONE_KEYS = {
+    "ZoneType_Graveyard": "graveyard",
+    "ZoneType_Exile": "exile",
+    "ZoneType_Library": "library_known",
+    "ZoneType_Revealed": "revealed",
+    "ZoneType_Pending": "pending",
+    "ZoneType_Command": "command",
+}
+_COUNTED_ZONES = {
+    "ZoneType_Hand": "hand", "ZoneType_Library": "library", "ZoneType_Graveyard": "graveyard",
+    "ZoneType_Exile": "exile", "ZoneType_Battlefield": "battlefield",
+}
+# Mana abilities are offered for every untapped land on every priority; they say
+# nothing about a stall and would bury the rest.
+_SKIPPED_ACTIONS = {"ActionType_Activate_Mana", "ActionType_Pass", "ActionType_FloatMana"}
+
+
+def _zones_by_id(state) -> dict:
+    try:
+        zones = state.get_full_state().get("zones") or []
+    except Exception:
+        return {}
+    by_id = {}
+    for zone in zones:
+        if isinstance(zone, dict) and zone.get("zoneId") is not None:
+            try:
+                by_id[int(zone["zoneId"])] = zone
+            except (TypeError, ValueError):
+                continue
+    return by_id
+
+
+def _available_actions(state, seat) -> tuple[dict, dict]:
+    """({instance_id: ["Cast", "Activate", ...]}, {instance_id: grpId}) for our seat.
+
+    This is the state's ``actions`` list -- Arena's verdict on what each seat may
+    do -- so a card in the graveyard or exile that shows up here really is
+    castable from there right now (flashback, escape, adventure, foretell...).
+    """
+    try:
+        actions = state.get_actions() or []
+    except Exception:
+        return {}, {}
+    found: dict[int, list[str]] = {}
+    grp_ids: dict[int, int] = {}
+    for entry in actions:
+        if not isinstance(entry, dict):
+            continue
+        if seat is not None and entry.get("seatId") not in (None, seat):
+            continue
+        action = entry.get("action") if isinstance(entry.get("action"), dict) else entry
+        kind = str(action.get("actionType") or "")
+        instance_id = action.get("instanceId")
+        if kind in _SKIPPED_ACTIONS or not isinstance(instance_id, int):
+            continue
+        label = kind.replace("ActionType_", "")
+        if label not in found.setdefault(instance_id, []):
+            found[instance_id].append(label)
+        if action.get("grpId") is not None:
+            grp_ids.setdefault(instance_id, action.get("grpId"))
+    return found, grp_ids
+
+
+def _zone_breakdown(state, seat, opponent, index: dict) -> tuple[dict, dict, list]:
+    """(zones, zone_counts, castable) -- see the module docstring for the shape."""
+    zones_by_id = _zones_by_id(state)
+    actions, action_grp_ids = _available_actions(state, seat)
+    zones: dict[str, list] = {}
+    counts: dict[str, int] = {}
+    zone_of: dict[int, str] = {}
+
+    def _prefix(owner) -> str | None:
+        if owner is None:
+            return ""          # shared zone (pending, stack)
+        if seat is not None and owner == seat:
+            return ""
+        if opponent is not None and owner == opponent:
+            return "opponent_"
+        return None            # a seat we cannot place
+
+    for zone_id, zone in zones_by_id.items():
+        kind = str(zone.get("type") or "")
+        prefix = _prefix(zone.get("ownerSeatId"))
+        if prefix is None:
+            continue
+        ids = [i for i in (zone.get("objectInstanceIds") or []) if isinstance(i, int)]
+        if kind in _COUNTED_ZONES:
+            counts[prefix + _COUNTED_ZONES[kind]] = len(ids)
+        short = kind.replace("ZoneType_", "").lower()
+        for instance_id in ids:
+            zone_of[instance_id] = prefix + short
+        key = _ZONE_KEYS.get(kind)
+        if not key:
+            continue
+        entries = []
+        if kind == "ZoneType_Library":
+            # Library objects are only sent when someone can see them: a revealed
+            # top card, a looked-at card. Position 0 is the top; None means Arena
+            # sent the object without placing it in the library's order.
+            for obj in index.values():
+                if obj.get("zoneId") != zone_id:
+                    continue
+                if str(obj.get("visibility", "")) == "Visibility_Hidden":
+                    continue
+                entry = object_label(obj)
+                entry["position"] = ids.index(obj["instanceId"]) if obj.get("instanceId") in ids else None
+                entry["visibility"] = str(obj.get("visibility", "")).replace("Visibility_", "") or None
+                entries.append(entry)
+            entries.sort(key=lambda e: (e["position"] is None, e["position"] or 0))
+        else:
+            for instance_id in ids:
+                obj = index.get(instance_id)
+                if isinstance(obj, dict):
+                    entry = object_label(obj)
+                    if kind == "ZoneType_Pending":
+                        entry["seat"] = obj.get("controllerSeatId", obj.get("ownerSeatId"))
+                    entries.append(entry)
+        for entry in entries:
+            if entry.get("instance_id") in actions:
+                entry["can"] = actions[entry["instance_id"]]
+        if entries:
+            zones[prefix + key] = entries[:_MAX_CARDS_PER_ZONE]
+
+    castable = []
+    for instance_id, kinds in actions.items():
+        obj = index.get(instance_id)
+        entry = object_label(obj) if isinstance(obj, dict) else card_label(action_grp_ids.get(instance_id))
+        entry["instance_id"] = instance_id
+        entry["zone"] = zone_of.get(instance_id)
+        entry["can"] = kinds
+        castable.append(entry)
+        if len(castable) >= _MAX_CARDS_PER_ZONE:
+            break
+    return zones, counts, castable
+
+
 def _colours_of(cards: list[dict]) -> str:
     """Rough colour identity of a card list, from the local database when known."""
     letters = []
@@ -319,7 +545,8 @@ def _colours_of(cards: list[dict]) -> str:
         try:
             from AI.Utilities.CardInfo import get_card_info_local
 
-            info = get_card_info_local(card.get("grp_id")) or {}
+            # An ability's own grp_id is not a card; its source card has the colours.
+            info = get_card_info_local(card.get("source_grp_id") or card.get("grp_id")) or {}
             for colour in info.get("colors") or []:
                 letter = str(colour).replace("CardColor_", "")[:1].upper()
                 if letter and letter not in letters:
@@ -328,6 +555,157 @@ def _colours_of(cards: list[dict]) -> str:
             continue
     order = "WUBRG"
     return "".join(sorted(letters, key=order.find))
+
+
+def _turn_snapshot(state) -> dict | None:
+    """Turn number, phase, step and whose decision it is, as Arena reports them."""
+    try:
+        turn = state.get_turn_info() or {}
+    except Exception:
+        return None
+    if not isinstance(turn, dict) or not turn:
+        return None
+    number = turn.get("turnNumber")
+    if number is None:
+        # The merged state can carry turnNumber on the player entries only
+        # (see OnPlayTest in tests/test_data_log.py).
+        try:
+            numbers = [p.get("turnNumber") for p in state.get_players() or []
+                       if isinstance(p, dict) and isinstance(p.get("turnNumber"), int)]
+            number = max(numbers) if numbers else None
+        except Exception:
+            number = None
+    return {
+        "turn_number": number,
+        "phase": turn.get("phase"),
+        "step": turn.get("step"),
+        "active_player": turn.get("activePlayer"),
+        "priority_player": turn.get("priorityPlayer"),
+        "decision_player": turn.get("decisionPlayer"),
+    }
+
+
+def _life_totals(state, seat, opponent) -> dict | None:
+    try:
+        players = state.get_players() or []
+    except Exception:
+        return None
+    life = {}
+    for player in players:
+        if not isinstance(player, dict):
+            continue
+        number = player.get("systemSeatNumber")
+        if number is None or player.get("lifeTotal") is None:
+            continue
+        if seat is not None and number == seat:
+            life["me"] = player.get("lifeTotal")
+        elif opponent is not None and number == opponent:
+            life["opponent"] = player.get("lifeTotal")
+    return life or None
+
+
+# A pending request is kept for "what was the bot asked and failed to answer".
+# Requests vary a lot in size (ActionsAvailableReq lists every castable card with
+# its mana cost), so they are trimmed: no deeper than _REQ_MAX_DEPTH, no list
+# longer than _REQ_MAX_ITEMS, and dropped to a keys-only outline past _REQ_MAX_BYTES.
+_REQ_MAX_DEPTH = 8
+_REQ_MAX_ITEMS = 30
+_REQ_MAX_BYTES = 12000
+_REQ_DROP_KEYS = {"manaCost", "manaPaymentOptions", "autoTapSolution", "manaSolution",
+                  "highlight", "facetId", "shouldStop"}
+_INSTANCE_KEYS = ("instanceId", "targetInstanceId", "sourceId", "attackerInstanceId",
+                  "blockerInstanceId", "ids", "attackerInstanceIds", "selectedAttackerInstanceIds")
+
+
+def _trim(value, depth=0):
+    if depth >= _REQ_MAX_DEPTH:
+        return "..."
+    if isinstance(value, dict):
+        return {k: _trim(v, depth + 1) for k, v in value.items() if k not in _REQ_DROP_KEYS}
+    if isinstance(value, list):
+        items = [_trim(v, depth + 1) for v in value[:_REQ_MAX_ITEMS]]
+        if len(value) > _REQ_MAX_ITEMS:
+            items.append(f"... {len(value) - _REQ_MAX_ITEMS} more")
+        return items
+    if isinstance(value, str) and len(value) > 200:
+        return value[:200] + "..."
+    return value
+
+
+def _instance_ids(value, found: set) -> None:
+    """Every instance id the request mentions, so they can be named."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in _INSTANCE_KEYS:
+                for candidate in item if isinstance(item, list) else [item]:
+                    if isinstance(candidate, int):
+                        found.add(candidate)
+            if isinstance(item, (dict, list)):
+                _instance_ids(item, found)
+    elif isinstance(value, list):
+        for item in value:
+            _instance_ids(item, found)
+
+
+def summarize_request(message, index: dict | None = None) -> dict | None:
+    """A trimmed copy of one GRE request, with the objects it names labelled.
+
+    ``objects`` maps each instance id the request mentions (targets, choices,
+    the source of an ability) to its card entry, because the request itself
+    only carries numbers.
+    """
+    if not isinstance(message, dict):
+        return None
+    kind = str(message.get("type") or "").removeprefix("GREMessageType_")
+    body_key = kind[:1].lower() + kind[1:] if kind else ""
+    body = message.get(body_key) if body_key else None
+    summary = {
+        "type": kind or None,
+        "msg_id": message.get("msgId"),
+        "game_state_id": message.get("gameStateId"),
+        "prompt_id": (message.get("prompt") or {}).get("promptId"),
+        "body": _trim(body) if body is not None else None,
+    }
+    if isinstance(body, dict) and kind == "ActionsAvailableReq":
+        # The actions list is the whole point here; name each castable card.
+        summary["body"] = {"actions": [
+            {"action": str(a.get("actionType", "")).replace("ActionType_", ""),
+             "instance_id": a.get("instanceId"),
+             "ability_grp_id": a.get("abilityGrpId"),
+             **card_label(a.get("grpId"))}
+            for a in (body.get("actions") or [])[:_REQ_MAX_ITEMS] if isinstance(a, dict)
+        ]}
+    try:
+        if len(json.dumps(summary, ensure_ascii=False)) > _REQ_MAX_BYTES:
+            summary["body"] = {"truncated": True,
+                               "keys": sorted(body.keys()) if isinstance(body, dict) else None}
+    except (TypeError, ValueError):
+        summary["body"] = None
+    if index:
+        found: set = set()
+        _instance_ids(body, found)
+        named = {}
+        for instance_id in sorted(found)[:_REQ_MAX_ITEMS]:
+            obj = index.get(instance_id)
+            if isinstance(obj, dict):
+                label = object_label(obj)
+                label["seat"] = obj.get("controllerSeatId", obj.get("ownerSeatId"))
+                named[str(instance_id)] = label
+        if named:
+            summary["objects"] = named
+    return summary
+
+
+def _watchdog_summary(watchdog) -> dict | None:
+    if not isinstance(watchdog, dict):
+        return None
+    age = watchdog.get("age_sec")
+    return {
+        "decision": watchdog.get("decision"),
+        "evidence": watchdog.get("evidence"),
+        "reason": watchdog.get("reason"),
+        "age_sec": round(float(age), 1) if isinstance(age, (int, float)) else None,
+    }
 
 
 # --------------------------------------------------------------------------
@@ -383,16 +761,30 @@ def record_safety_concede(
     my_seat=None,
     target_in_progress=False,
     choice_on_stack=False,
+    watchdog=None,
+    pending_request=None,
 ) -> bool:
-    """Snapshot the board and write one concession line. Never raises."""
+    """Snapshot the board and write one concession line. Never raises.
+
+    ``watchdog`` is the stall watchdog's ``describe()`` taken before the
+    concession cleared it; ``pending_request`` is the last GRE request sent to
+    our seat. Both are optional, so callers without them still work.
+    """
     try:
         cards = {"battlefield": [], "opponent_battlefield": [], "hand": [],
                  "outside_hand": [], "stack": [], "opponent_stack": []}
         opponent = None
         top_revealed = False
+        turn = life = None
+        request = None
+        zones: dict = {}
+        zone_counts: dict = {}
+        castable: list = []
+        game_state_id = None
+        seat = int(my_seat) if my_seat is not None else None
+        index: dict = {}
         if state is not None:
             index = _object_index(state)
-            seat = int(my_seat) if my_seat is not None else None
             opponent = _opponent_seat(state, seat)
             cards["hand"] = _zone_cards(state, ZONE_HAND, seat, index)
             cards["battlefield"] = _zone_cards(state, ZONE_BATTLEFIELD, seat, index)
@@ -406,6 +798,23 @@ def record_safety_concede(
                 + _zone_cards(state, ZONE_EXILE, seat, index)
             )
             top_revealed = _top_of_library_revealed(state, seat)
+            turn = _turn_snapshot(state)
+            life = _life_totals(state, seat, opponent)
+            try:
+                zones, zone_counts, castable = _zone_breakdown(state, seat, opponent, index)
+            except Exception as exc:
+                _note_error(exc)
+            if any(card.get("position") == 0 for card in zones.get("library_known", [])):
+                top_revealed = True
+            try:
+                game_state_id = state.get_full_state().get("gameStateId")
+            except Exception:
+                game_state_id = None
+        try:
+            request = summarize_request(pending_request, index)
+        except Exception as exc:  # a strange request must not cost the whole record
+            _note_error(exc)
+            request = None
 
         colours = _colours_of(cards["opponent_battlefield"] + cards["opponent_stack"])
         ts, epoch = _now()
@@ -426,6 +835,17 @@ def record_safety_concede(
             "opponent_stack": cards["opponent_stack"],
             "target_in_progress": bool(target_in_progress),
             "choice_on_stack": bool(choice_on_stack),
+            # Added 16 Dec 2026 (schemas 2 and 3). Older lines lack these keys.
+            "schema": 3,
+            "my_seat": seat,
+            "game_state_id": game_state_id,
+            "prompt": _watchdog_summary(watchdog),
+            "turn": turn,
+            "life": life,
+            "pending_request": request,
+            "zones": zones,
+            "zone_counts": zone_counts,
+            "castable": castable,
         }
         return _append(SAFETY_FILE, record, DATASET_SAFETY)
     except Exception as exc:

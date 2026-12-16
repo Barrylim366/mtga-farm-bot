@@ -723,6 +723,22 @@ Enable either dataset in **Settings → Data Logging**:
   concession, with the board at that moment: cards in hand, cards outside the hand
   (graveyard and exile), both battlefields, both stacks, whether the top of the
   library was revealed, and whether a target or choice prompt was pending.
+  Since 16 Dec 2026 each line also records which prompt the stall watchdog was
+  waiting on (and for how long), the turn, phase, step and whose decision it was,
+  both life totals, and a trimmed copy of the last request Arena sent the bot
+  (its options and targets, with the cards they point at named). Triggered and
+  activated abilities on the stack are named after their source card ("… (ability)")
+  and tokens after their type and stats ("Cat token 1/1"); before this both showed
+  as unknown cards. Each card carries its instance id, so a request's targets can be
+  matched to the board. Older lines simply lack the new fields.
+  "Outside the hand" is also broken down per zone for both players: graveyard and
+  exile (each card marked with what Arena says it can do right now, e.g. cast from
+  the graveyard), known library cards (revealed or looked at) with their position
+  from the top, revealed cards, anything mid-cast in the pending zone, and the
+  command zone. A `castable` list gives everything the bot could cast, play or
+  activate at that moment from any zone (mana abilities left out), and
+  `zone_counts` gives hand, library and graveyard sizes for both players. The old
+  `outside_hand` field is kept for older reports.
 
 Each line is appended and flushed immediately, so the data survives both
 `runtime/logs/bot.log` being truncated on the next start and Arena's `Player.log`

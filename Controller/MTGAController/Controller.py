@@ -11963,10 +11963,13 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
             self.__concession_claim_reason = reason
             self.__conceded_match_id = self.__live_match_id
             self.__concede_completed_event.clear()
+        # Read what the watchdog was waiting on before the clear below wipes it;
+        # until 16 Dec the concede dataset never knew which prompt stalled.
+        watchdog_snapshot = self.__stall_snapshot_for_data_log()
         self.__clear_stall_watchdog("concession claimed")
         self.__cancel_emergency_concede_timer("concession claimed")
         # Local dataset: the board as it stood when the concession was claimed.
-        self._record_safety_concede(reason)
+        self._record_safety_concede(reason, *watchdog_snapshot)
         bot_logger.log_info(f"CONCEDE_CLAIMED: reason={reason}")
         return True
 
@@ -12152,7 +12155,20 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         except Exception:
             return False
 
-    def _record_safety_concede(self, reason: str) -> None:
+    def __stall_snapshot_for_data_log(self) -> tuple:
+        """(watchdog describe(), last request to our seat), or (None, None).
+
+        Read-only: it never creates a tracker or touches its state.
+        """
+        try:
+            tracker = getattr(self, "_Controller__decision_watchdog", None)
+            if tracker is None:
+                return None, None
+            return tracker.describe(), getattr(tracker, "last_local_request", None)
+        except Exception:
+            return None, None
+
+    def _record_safety_concede(self, reason: str, watchdog=None, pending_request=None) -> None:
         """Append one line to the local safety-concede dataset (no-op when off)."""
         try:
             import analytics.data_log as data_log
@@ -12160,6 +12176,8 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
             if not data_log.is_enabled():
                 return
             data_log.record_safety_concede(
+                watchdog=watchdog,
+                pending_request=pending_request,
                 reason=reason,
                 match_id=self.last_match_id(),
                 mode=self._game_mode,
