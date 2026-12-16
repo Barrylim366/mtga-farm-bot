@@ -5095,7 +5095,7 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         if self._click_image_in_scaled_arena_region(
             event_play, "STARTER_EVENT_PLAY", rel_region=self._EVENT_PLAY_ROI,
             confidence=0.80, timeout=2.0,
-            action_guard=self._starter_navigation_may_act,
+            action_guard=self._queue_join_may_act,
         ):
             bot_logger.log_info("Starter: re-queued from event landing page via Play button.")
             time.sleep(1.0)
@@ -6385,9 +6385,22 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         if self._navigate_to_home():
             self._starter_dead_ends = 0
 
+    def _queue_join_may_act(self) -> bool:
+        """Starter navigation may act and no network-error backoff is running.
+
+        Only the event page's Play press joins the queue, so only it waits out
+        the backoff: a pass already under way when the OK is clicked must not
+        press Play straight back into the refusal.
+        """
+        if self._queue_hold_until > time.monotonic():
+            return False
+        return self._starter_navigation_may_act()
+
     def _click_starter_button(self, template: str, label: str) -> bool:
         """Click one of the event's bottom-right pill buttons by template."""
-        if not self._starter_navigation_may_act():
+        guard = (self._queue_join_may_act if label == "STARTER_EVENT_PLAY"
+                 else self._starter_navigation_may_act)
+        if not guard():
             return False
         path = os.path.join(self._buttons_dir(), template)
         if not os.path.exists(path):
@@ -6396,7 +6409,7 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         if self._click_image_in_scaled_arena_region(
             path, label, rel_region=self._EVENT_PLAY_ROI,
             confidence=self._STARTER_SCREEN_CONFIDENCE, timeout=1.5,
-            action_guard=self._starter_navigation_may_act,
+            action_guard=guard,
         ):
             return True
         bot_logger.log_error(f"Starter: {template} was detected but no longer clickable.")
@@ -12875,6 +12888,7 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         self._mulligan_count = 0
         self._mulligan_pending_done = False
         self._starter_dead_ends = 0
+        self._reset_network_error_streak()
         self.__clear_cast_ack_attempts("reset_for_new_game")
         self.__group_prompt_seq += 1
         self.__group_prompt_match_id = None
@@ -13953,6 +13967,10 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
                     "finished, but other accounts may still owe quests or wins"
                 )
                 return
+            # Arena refused the last join ("Network Error"): wait out the
+            # backoff instead of pressing Play into the same refusal.
+            if self._queue_on_network_hold():
+                continue
             self._probe_report_dialog_if_queue_is_stuck()
             self.start_game_from_home_screen()
             time.sleep(3.0)

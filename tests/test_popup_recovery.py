@@ -651,5 +651,191 @@ class PopupRecoveryTests(unittest.TestCase):
         )
 
 
+class NetworkErrorPopupTests(unittest.TestCase):
+    """2026-12-17: "Network Error / Unable to join event" swallowed 90 minutes."""
+
+    # Same harness as PopupRecoveryTests, without inheriting (and re-running)
+    # all of its tests.
+    setUp = PopupRecoveryTests.setUp
+    arm = PopupRecoveryTests.arm
+
+    def _fixture(self):
+        # Live capture with everything outside the modal band blacked out, so
+        # nothing a player's overlay draws at the screen edges can be relied on.
+        frame = cv2.imread(str(Path(__file__).parent / "fixtures" / "network_error.jpg"))
+        self.assertIsNotNone(frame)
+        return frame
+
+    @unittest.skipIf(cv2 is None, "OpenCV unavailable")
+    def test_network_error_modal_offers_ok_at_any_window_size(self):
+        frame = self._fixture()
+        self.c._ensure_arena_region = Mock(return_value=None)
+        for width, height in ((1920, 1080), (1280, 720)):
+            arena = (200, 100, width, height)
+            self.c._arena_region_provider._last_detection_result = ArenaDetectionResult(
+                False, arena, "anchor_not_found", "modal hides anchors",
+            )
+            self.c._popup_vision.capture = Mock(return_value=cv2.resize(frame, (width, height)))
+            candidate = Controller._find_blocking_popup(self.c)
+            self.assertIsNotNone(candidate)
+            self.assertEqual(candidate[0], "POPUP_NETWORK_ERROR_OK")
+            self.assertTrue(self.c._popup_modal_present)
+            self.assertLess(abs(candidate[1][0] - (200 + width / 2)), 5)
+            self.assertLess(abs(candidate[1][1] - (100 + 623 * height / 1080)), 6)
+
+    @unittest.skipIf(cv2 is None, "OpenCV unavailable")
+    def test_title_without_ok_still_blocks_other_clicks(self):
+        frame = self._fixture()
+        frame[585:665, 800:1120] = 0
+        self.c._ensure_arena_region = Mock(return_value=(0, 0, 1920, 1080))
+        self.c._popup_vision.capture = Mock(return_value=frame)
+        self.assertIsNone(Controller._find_blocking_popup(self.c))
+        self.assertTrue(self.c._popup_modal_present)
+
+    @unittest.skipIf(cv2 is None, "OpenCV unavailable")
+    def test_other_modals_are_not_network_errors(self):
+        lost = cv2.imread(str(Path(__file__).parent / "fixtures" / "connection_lost.jpg"))
+        self.c._ensure_arena_region = Mock(return_value=(0, 0, 1920, 1080))
+        self.c._popup_vision.capture = Mock(return_value=cv2.resize(lost, (1920, 1080)))
+        self.assertEqual(Controller._find_blocking_popup(self.c)[0], "POPUP_RECONNECT")
+        import numpy as np
+        self.c._popup_vision.capture = Mock(return_value=np.zeros((1080, 1920, 3), dtype=np.uint8))
+        self.assertIsNone(Controller._find_blocking_popup(self.c))
+        self.assertFalse(self.c._popup_modal_present)
+
+    REFUSAL = (
+        "[UnityCrossThreadLogger]==> EventEnterPairing {\"id\":\"c7a6\"}\n"
+        "Error response for message c7a6. Server Error Code: 8000 Message: "
+        "EventState.IssueAiBotMatch: Match Creation is Unavailable\n"
+        "Error joining event queue: Error : 8000 | Message : "
+        "EventState.IssueAiBotMatch: Match Creation is Unavailable\n"
+        "[Accounts - SharedContextView] Refreshing access token.\n"
+    )
+
+    def _log(self, text):
+        with open(self.c._log_path, "a", encoding="utf-8") as f:
+            f.write(text)
+
+    def _dismiss_once(self):
+        self._log(self.REFUSAL)
+        self.c._popup_signature = None
+        self.c._find_blocking_popup.return_value = (
+            "POPUP_NETWORK_ERROR_OK", (960, 623), (0, 0, 1920, 1080))
+        self.arm()
+        with patch("runtime_status.set_intentional_wait") as wait, \
+                patch("runtime_status.set_recovery_reason"):
+            self.assertTrue(self.c._recover_blocking_popup())
+        return wait
+
+    def test_ok_click_holds_the_queue_with_growing_backoff(self):
+        wait = self._dismiss_once()
+        self.c._click_abs.assert_called_with(960, 623, "POPUP_NETWORK_ERROR_OK")
+        self.assertEqual(self.c._network_error_streak, 1)
+        self.assertEqual(self.c._queue_hold_until, self.clock.return_value + 60.0)
+        wait.assert_called_once_with(65.0, "network_error_backoff")
+        holds = []
+        for _ in range(5):
+            self._dismiss_once()
+            holds.append(self.c._queue_hold_until - self.clock.return_value)
+        self.assertEqual(holds, [120.0, 300.0, 600.0, 900.0, 900.0])
+
+    def test_refusal_in_log_is_current_until_something_newer(self):
+        self.assertFalse(self.c._network_error_in_log())
+        self._log(self.REFUSAL)
+        self.assertTrue(self.c._network_error_in_log())
+        for newer in ('[UnityCrossThreadLogger]==> EventEnterPairing {"id":"next"}\n',
+                      '[UnityCrossThreadLogger]Client.SceneChange {"toSceneName":"Home"}\n'):
+            with self.subTest(newer=newer):
+                open(self.c._log_path, "w").close()
+                self._log(self.REFUSAL + newer)
+                self.assertFalse(self.c._network_error_in_log())
+
+    def test_modal_without_log_evidence_waits_thirty_seconds(self):
+        self.c._find_blocking_popup.return_value = (
+            "POPUP_NETWORK_ERROR_OK", (960, 623), (0, 0, 1920, 1080))
+        self.arm()
+        self.assertFalse(self.c._recover_blocking_popup())
+        self.clock.return_value += 24.99
+        self.assertFalse(self.c._recover_blocking_popup())
+        self.c._click_abs.assert_not_called()
+        self.clock.return_value += 0.01
+        with patch("runtime_status.set_intentional_wait"), patch("runtime_status.set_recovery_reason"), \
+                patch("Controller.MTGAController.popup_recovery.bot_logger.log_info") as info:
+            self.assertTrue(self.c._recover_blocking_popup())
+        self.c._click_abs.assert_called_once_with(960, 623, "POPUP_NETWORK_ERROR_OK")
+        self.assertIn("modal on screen only", info.call_args_list[-1].args[0])
+        self.assertEqual(self.c._network_error_streak, 1)
+
+    def test_modal_with_log_evidence_clicks_after_five_seconds(self):
+        with patch("Controller.MTGAController.popup_recovery.bot_logger.log_info") as info:
+            self._dismiss_once()
+        self.assertIn("Player.log's join refusal", info.call_args_list[-1].args[0])
+
+    def test_other_popups_do_not_start_a_backoff(self):
+        self.arm()
+        self.assertTrue(self.c._recover_blocking_popup())
+        self.assertEqual(self.c._network_error_streak, 0)
+        self.assertEqual(self.c._queue_hold_until, 0.0)
+
+    def test_queue_waits_out_the_hold_then_queues(self):
+        self._dismiss_once()
+        self.c._starter_navigation_may_act = Mock(return_value=True)
+        with patch("Controller.MTGAController.popup_recovery.time.sleep") as sleep:
+            self.assertTrue(self.c._queue_on_network_hold())
+            sleep.assert_called_once_with(3.0)
+            self.assertFalse(self.c._queue_join_may_act())
+            self.clock.return_value += 60.0
+            self.assertFalse(self.c._queue_on_network_hold())
+        self.assertTrue(self.c._queue_join_may_act())
+        self.assertEqual(self.c._queue_hold_until, 0.0)
+
+    def test_only_the_event_play_press_waits_for_the_hold(self):
+        self._dismiss_once()
+        self.c._starter_navigation_may_act = Mock(return_value=True)
+        self.c._click_image_in_scaled_arena_region = Mock(return_value=True)
+        self.assertFalse(self.c._click_starter_button("event_play.png", "STARTER_EVENT_PLAY"))
+        self.assertTrue(self.c._click_starter_button("event_start.png", "STARTER_EVENT_START"))
+        self.c._click_image_in_scaled_arena_region.assert_called_once()
+
+    def test_fourth_refusal_in_a_row_asks_for_an_arena_restart(self):
+        restart = Mock(return_value=True)
+        self.c.set_arena_restart_callback(restart)
+        for _ in range(3):
+            self._dismiss_once()
+        restart.assert_not_called()
+        self.assertFalse(self.c._stop_queue_spam)
+        self._dismiss_once()
+        restart.assert_called_once()
+        self.assertIn("4 times in a row", restart.call_args.args[0])
+        self.assertTrue(self.c._stop_queue_spam)
+        self._dismiss_once()
+        restart.assert_called_once()
+
+    def test_declined_restart_keeps_backing_off(self):
+        restart = Mock(return_value=False)
+        self.c.set_arena_restart_callback(restart)
+        for _ in range(5):
+            self._dismiss_once()
+        self.assertEqual(restart.call_count, 2)
+        self.assertFalse(self.c._stop_queue_spam)
+        self.assertEqual(self.c._queue_hold_until, self.clock.return_value + 900.0)
+
+    def test_without_a_restart_handler_it_only_backs_off(self):
+        for _ in range(5):
+            self._dismiss_once()
+        self.assertFalse(self.c._stop_queue_spam)
+        self.assertFalse(self.c._arena_restart_requested)
+
+    def test_a_finished_match_clears_the_streak(self):
+        self._dismiss_once()
+        self._dismiss_once()
+        self.c._retire_input_workers = Mock()
+        self.c.reset_for_new_game()
+        self.assertEqual(self.c._network_error_streak, 0)
+        self.assertEqual(self.c._queue_hold_until, 0.0)
+        self._dismiss_once()
+        self.assertEqual(self.c._queue_hold_until, self.clock.return_value + 60.0)
+
+
 if __name__ == "__main__":
     unittest.main()
