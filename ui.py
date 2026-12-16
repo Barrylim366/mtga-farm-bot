@@ -2453,6 +2453,12 @@ class MTGBotUI(tk.Tk):
         # the budget in _accept_arena_restart.
         self._arena_restart_times = []
         self._arena_restart_lock = threading.Lock()
+        # Set while a restart owns the UI; Stop cancels it (see
+        # _restart_arena_and_resume).
+        self._arena_restart_cancel = None
+        self._arena_restart_login = None
+        self._arena_restart_play_deadline = None
+        self._resuming_after_arena_restart = False
         self.config_manager = ConfigManager()
         # Arena's daily reset decides which day the quest/win counters belong to,
         # so set it before anything reads daily_progress.
@@ -2829,7 +2835,7 @@ class MTGBotUI(tk.Tk):
     def _poll_stop_hotkey(self):
         if self._stop_hotkey_requested.is_set():
             self._stop_hotkey_requested.clear()
-            if self.bot_running:
+            if self.bot_running or getattr(self, "_arena_restart_cancel", None) is not None:
                 self._stop_bot()
         self.after(50, self._poll_stop_hotkey)
 
@@ -4773,6 +4779,9 @@ class MTGBotUI(tk.Tk):
     def _start_bot(self):
         if self.bot_running:
             return
+        if self._arena_restart_cancel is not None:
+            # The restart presses Start itself once Arena is back; Stop cancels it.
+            return
         if self._manual_login_in_progress():
             messagebox.showinfo(
                 "Account Manager",
@@ -4808,13 +4817,22 @@ class MTGBotUI(tk.Tk):
         )
 
     def _on_start_bot_setup_check_done(self, setup_ok: bool) -> None:
+        resuming = self._resuming_after_arena_restart
+        self._resuming_after_arena_restart = False
+        kept_deadline = self._arena_restart_play_deadline
+        self._arena_restart_play_deadline = None
         if not setup_ok:
             self._set_startup_loading(False)
             return
         self.bot_running = True
         self._play_run_token = object()
-        hours = self.config_manager.get_max_play_hours()
-        self._play_deadline = time.monotonic() + hours * 3600 if hours else None
+        if resuming:
+            # An automatic restart keeps the session's deadline; only a Start
+            # the user presses opens a new max-play-hours window.
+            self._play_deadline = kept_deadline
+        else:
+            hours = self.config_manager.get_max_play_hours()
+            self._play_deadline = time.monotonic() + hours * 3600 if hours else None
         self._poll_play_time_limit(self._play_run_token)
         self._set_running_state(True)
         self._set_startup_loading(True, self._STARTUP_TEXT_CARDS)
@@ -4889,6 +4907,10 @@ class MTGBotUI(tk.Tk):
         holds the old Player.log open and Arena starts a new one, so a fresh
         Start is the only way every part of the bot sees the new client. It is
         what a person would do: Stop, restart Arena, Start.
+
+        The restart owns the UI until it settles: Start and the Account
+        Manager's Log In stay blocked, and Stop (button, mouse-wheel hotkey or
+        closing the window) cancels it before its next step.
         """
         import bot_logger
         if not self.bot_running or token is not self._play_run_token:
@@ -4907,8 +4929,14 @@ class MTGBotUI(tk.Tk):
                         break
         except Exception as exc:
             bot_logger.log_error(f"ARENA_RESTART: could not look up the current account: {exc}")
+        # The session resumes with the play-time deadline it already had; a
+        # restart must not hand it a fresh max-play-hours window.
+        play_deadline = self._play_deadline
         bot_logger.log_error(f"ARENA_RESTART: {reason}; stopping the session to restart Arena.")
         self._stop_bot()
+        cancel = threading.Event()
+        self._arena_restart_cancel = cancel
+        self._arena_restart_play_deadline = play_deadline
         try:
             # Not "stopped": the scheduler restarts a bot that reports stopped.
             runtime_status.set_mode("arena_restart", bot_state="arena_restart")
@@ -4919,36 +4947,71 @@ class MTGBotUI(tk.Tk):
             runtime_status.set_recovery_reason("arena_restart")
         except Exception:
             pass
+        # Start disabled, Stop enabled: Stop now means "cancel the restart".
+        self._set_running_state(True)
+        self._set_status("Status: Restarting Arena", running=True)
         self._set_startup_loading(True, "Restarting Arena")
         threading.Thread(
             target=self._arena_restart_worker,
-            args=(log_path, account, reason),
+            args=(log_path, account, cancel),
             name="arena-restart",
             daemon=True,
         ).start()
 
-    def _arena_restart_worker(self, log_path: str, account, reason) -> None:
+    def _cancel_arena_restart(self) -> bool:
+        """Tk thread: cancel a running restart. True if there was one."""
+        cancel = self._arena_restart_cancel
+        if cancel is None:
+            return False
         import bot_logger
+        cancel.set()
+        self._arena_restart_cancel = None
+        self._arena_restart_play_deadline = None
+        login = self._arena_restart_login
+        if login is not None:
+            login._stop_requested = True
+        bot_logger.log_info("ARENA_RESTART: cancelled by Stop.")
+        try:
+            runtime_status.clear_intentional_wait()
+            runtime_status.set_mode("stopped", bot_state="arena_restart_cancelled")
+        except Exception:
+            pass
+        self._set_startup_loading(False)
+        return True
+
+    def _arena_restart_worker(self, log_path: str, account, cancel) -> None:
         ok, message = False, "The Arena restart did not finish."
         try:
-            ok, message = self._restart_arena_steps(log_path, account)
+            ok, message = self._restart_arena_steps(log_path, account, cancel)
         except Exception as exc:
             message = f"The Arena restart failed: {exc}"
+        self.after(0, lambda: self._finish_arena_restart(cancel, ok, message))
+
+    def _finish_arena_restart(self, cancel, ok: bool, message: str) -> None:
+        """Tk thread: only the restart that still owns the UI may report back."""
+        import bot_logger
+        self._arena_restart_login = None
+        if cancel.is_set() or self._arena_restart_cancel is not cancel:
+            return
+        self._arena_restart_cancel = None
+        self._set_startup_loading(False)
+        self._set_running_state(False)
         if ok:
             bot_logger.log_info(f"ARENA_RESTART: {message} Starting the bot again.")
-            self.after(0, self._resume_after_arena_restart)
+            self._resume_after_arena_restart()
             return
+        self._arena_restart_play_deadline = None
         bot_logger.log_error(f"ARENA_RESTART: {message} The bot stays stopped.")
         try:
             runtime_status.clear_intentional_wait()
             runtime_status.set_mode("stopped", bot_state="arena_restart_failed")
         except Exception:
             pass
-        self.after(0, lambda: self._set_startup_loading(False))
 
-    def _restart_arena_steps(self, log_path: str, account) -> tuple[bool, str]:
+    def _restart_arena_steps(self, log_path: str, account, cancel) -> tuple[bool, str]:
         import bot_logger
         from vision.window_locator import mtga_window_process_id
+        cancelled = (False, "The restart was cancelled.")
         running = arena_process.mtga_processes()
         exe_path = next((path for _pid, path in running if path), "")
         plan = arena_process.launch_plan(exe_path)
@@ -4956,20 +5019,26 @@ class MTGBotUI(tk.Tk):
             return False, "Could not find how to start Arena (no launcher or game found)."
         bot_logger.log_info(f"ARENA_RESTART: will start Arena with {plan[0]} {plan[1]}.")
         log_before = arena_process.log_identity(log_path) if log_path else None
-        if not arena_process.close_arena():
-            return False, "Arena could not be closed."
+        if cancel.is_set():
+            return cancelled
+        if not arena_process.close_arena(should_stop=cancel.is_set):
+            return cancelled if cancel.is_set() else (False, "Arena could not be closed.")
+        if cancel.is_set():
+            return cancelled
         arena_process.start_arena(plan)
         bot_logger.log_info("ARENA_RESTART: Arena started; waiting for it to load.")
         state, message = arena_process.wait_for_client(
             log_path, log_before,
             window_up=lambda: mtga_window_process_id() is not None,
+            should_stop=cancel.is_set,
         )
         if state is None:
             return False, message
         bot_logger.log_info(f"ARENA_RESTART: {message}")
         # Home's own notifications and animations settle first; the bot's
         # popup recovery handles anything still left once it is running.
-        time.sleep(self._ARENA_RESTART_SETTLE_SEC)
+        if cancel.wait(self._ARENA_RESTART_SETTLE_SEC):
+            return cancelled
         if account is None:
             if state == "login":
                 return False, (
@@ -4984,6 +5053,9 @@ class MTGBotUI(tk.Tk):
             input_backend=self.config_manager.get_input_backend(),
             account_switch_enabled=False,
         )
+        self._arena_restart_login = login
+        if cancel.is_set():
+            return cancelled
         # The Controller constructor resets status.json; say again that this
         # is a restart in progress, not a stopped bot.
         try:
@@ -4994,13 +5066,26 @@ class MTGBotUI(tk.Tk):
         ok, login_message = login.sign_in_for_manual_play(
             account, on_status=lambda text: bot_logger.log_info(f"ARENA_RESTART: {text}")
         )
+        if cancel.is_set():
+            return cancelled
         if not ok:
             return False, f"Signing back in failed: {login_message}"
         return True, f"Arena is back and signed in ({login_message})"
 
     def _resume_after_arena_restart(self) -> None:
-        self._set_startup_loading(False)
         if self.bot_running:
+            return
+        deadline = self._arena_restart_play_deadline
+        if deadline is not None and time.monotonic() >= deadline:
+            # The play-time limit ran out during the restart: finish the way
+            # an expired limit always does, instead of starting a new window.
+            self._arena_restart_play_deadline = None
+            try:
+                runtime_status.clear_intentional_wait()
+                runtime_status.set_mode("stopped", bot_state="play_time_limit")
+            except Exception:
+                pass
+            self._announce_round_complete(time_limit=True)
             return
         # If Start's own setup check refuses, the bot is honestly stopped (and
         # the scheduler's stopped guard can act); a successful Start resets
@@ -5010,6 +5095,7 @@ class MTGBotUI(tk.Tk):
             runtime_status.set_mode("stopped", bot_state="arena_restarted")
         except Exception:
             pass
+        self._resuming_after_arena_restart = True
         self._start_bot()
 
     def _run_arena_setup_check_async(
@@ -5468,6 +5554,9 @@ class MTGBotUI(tk.Tk):
             pass
 
     def _stop_bot(self):
+        if getattr(self, "_arena_restart_cancel", None) is not None and self._cancel_arena_restart():
+            self._set_running_state(False)
+            return
         self.bot_running = False
         self._play_run_token = None
         job = self.__dict__.get("_play_limit_job")
@@ -7218,6 +7307,9 @@ class AccountManagerWindow(tk.Toplevel):
             return
         if getattr(self.master, "bot_running", False):
             self._set_footer_text("Stop the bot before logging in by hand.")
+            return
+        if getattr(self.master, "_arena_restart_cancel", None) is not None:
+            self._set_footer_text("The bot is restarting Arena; press Stop first to log in by hand.")
             return
         label = self._account_label(account)
         self._login_running = True

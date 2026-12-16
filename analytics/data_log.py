@@ -407,6 +407,8 @@ _ZONE_KEYS = {
     "ZoneType_Pending": "pending",
     "ZoneType_Command": "command",
 }
+# Zones Arena shares between both players, split here by each object's owner.
+_OWNER_SPLIT_ZONES = {"ZoneType_Battlefield", "ZoneType_Exile", "ZoneType_Command"}
 _COUNTED_ZONES = {
     "ZoneType_Hand": "hand", "ZoneType_Library": "library", "ZoneType_Graveyard": "graveyard",
     "ZoneType_Exile": "exile", "ZoneType_Battlefield": "battlefield",
@@ -479,12 +481,7 @@ def _zone_breakdown(state, seat, opponent, index: dict) -> tuple[dict, dict, lis
             return "opponent_"
         return None            # a seat we cannot place
 
-    for zone_id, zone in zones_by_id.items():
-        kind = str(zone.get("type") or "")
-        prefix = _prefix(zone.get("ownerSeatId"))
-        if prefix is None:
-            continue
-        ids = [i for i in (zone.get("objectInstanceIds") or []) if isinstance(i, int)]
+    def _emit(kind: str, zone_id, prefix: str, ids: list) -> None:
         if kind in _COUNTED_ZONES:
             counts[prefix + _COUNTED_ZONES[kind]] = len(ids)
         short = kind.replace("ZoneType_", "").lower()
@@ -492,7 +489,7 @@ def _zone_breakdown(state, seat, opponent, index: dict) -> tuple[dict, dict, lis
             zone_of[instance_id] = prefix + short
         key = _ZONE_KEYS.get(kind)
         if not key:
-            continue
+            return
         entries = []
         if kind == "ZoneType_Library":
             # Library objects are only sent when someone can see them: a revealed
@@ -521,6 +518,41 @@ def _zone_breakdown(state, seat, opponent, index: dict) -> tuple[dict, dict, lis
                 entry["can"] = actions[entry["instance_id"]]
         if entries:
             zones[prefix + key] = entries[:_MAX_CARDS_PER_ZONE]
+
+    for zone_id, zone in zones_by_id.items():
+        kind = str(zone.get("type") or "")
+        ids = [i for i in (zone.get("objectInstanceIds") or []) if isinstance(i, int)]
+        owner = zone.get("ownerSeatId")
+        if owner is None and kind in _OWNER_SPLIT_ZONES:
+            # Arena keeps one battlefield and one exile for both players
+            # (zones 28 and 29 carry no ownerSeatId), so each object decides
+            # whose count and list it belongs to: the battlefield by who
+            # controls it (a stolen creature fights for its controller), exile
+            # and command by who owns it.
+            first, second = (("controllerSeatId", "ownerSeatId")
+                             if kind == "ZoneType_Battlefield"
+                             else ("ownerSeatId", "controllerSeatId"))
+            groups: dict[str, list] = {}
+            unplaced = 0
+            for instance_id in ids:
+                obj = index.get(instance_id)
+                seat_of = (obj.get(first, obj.get(second))
+                           if isinstance(obj, dict) else None)
+                prefix = _prefix(seat_of) if seat_of is not None else None
+                if prefix is None:
+                    unplaced += 1
+                    continue
+                groups.setdefault(prefix, []).append(instance_id)
+            for prefix in ("", "opponent_"):
+                _emit(kind, zone_id, prefix, groups.get(prefix, []))
+            if unplaced and kind in _COUNTED_ZONES:
+                # Face-down or hidden objects Arena did not describe.
+                counts[_COUNTED_ZONES[kind] + "_unknown_owner"] = unplaced
+            continue
+        prefix = _prefix(owner)
+        if prefix is None:
+            continue
+        _emit(kind, zone_id, prefix, ids)
 
     castable = []
     for instance_id, kinds in actions.items():
@@ -658,6 +690,10 @@ def summarize_request(message, index: dict | None = None) -> dict | None:
         return None
     kind = str(message.get("type") or "").removeprefix("GREMessageType_")
     body_key = kind[:1].lower() + kind[1:] if kind else ""
+    if kind == "PromptReq":
+        # A PromptReq has no promptReq body: everything it asks is its prompt
+        # (promptId and parameters), measured in a live Player.log.
+        body_key = "prompt"
     body = message.get(body_key) if body_key else None
     summary = {
         "type": kind or None,

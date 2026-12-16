@@ -476,6 +476,34 @@ class WatchdogControllerIntegrationTest(unittest.TestCase):
         self.c._write_assign_damage_debug_bundle.assert_not_called()
         self.assertFalse(self.c._Controller__assign_damage_in_progress)
 
+    def test_regular_damage_request_during_first_strike_confirmation_is_answered(self):
+        # Accepting first strike's Done moves on to regular damage, and that
+        # step's own AssignDamageReq can arrive before the first handler has
+        # confirmed. It used to be dropped as a duplicate and left unanswered.
+        self._arm_assign_damage("Step_FirstStrikeDamage")
+        self._done_button_moves_game_to("Step_CombatDamage")
+
+        def click(*_):
+            self._set_step("Step_CombatDamage")
+            self.c._Controller__log_callback(self.c.patterns["assign_damage"], "{}")
+        self.c._click_abs = Mock(side_effect=click)
+        arms = self.timer.call_count
+        with patch("Controller.MTGAController.Controller.time.sleep"):
+            self.c._Controller__run_assign_damage_done()
+        self.c._click_abs.assert_called_once()
+        # Re-armed for the regular damage step.
+        self.assertEqual(self.timer.call_count, arms + 1)
+        self.assertTrue(self.c._Controller__assign_damage_in_progress)
+        self.assertEqual(self.c._Controller__assign_damage_step, "Step_CombatDamage")
+        self.assertFalse(self.c._Controller__assign_damage_followup)
+
+    def test_same_step_duplicate_is_still_ignored(self):
+        self._arm_assign_damage("Step_CombatDamage")
+        arms = self.timer.call_count
+        self.c._Controller__log_callback(self.c.patterns["assign_damage"], "{}")
+        self.assertEqual(self.timer.call_count, arms)
+        self.assertFalse(self.c._Controller__assign_damage_followup)
+
     def test_regular_damage_assignment_still_completes_on_step_change(self):
         self._arm_assign_damage("Step_CombatDamage")
         self._done_button_moves_game_to("Step_CombatEnd")

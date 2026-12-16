@@ -787,7 +787,24 @@ class NetworkErrorPopupTests(unittest.TestCase):
             self.clock.return_value += 60.0
             self.assertFalse(self.c._queue_on_network_hold())
         self.assertTrue(self.c._queue_join_may_act())
-        self.assertEqual(self.c._queue_hold_until, 0.0)
+
+    def test_an_expired_hold_check_never_clears_a_newer_hold(self):
+        # The queue thread only reads the deadline; a hold the popup thread
+        # writes around an expiry check survives it.
+        self._dismiss_once()
+        self.clock.return_value += 61.0
+        self.assertFalse(self.c._queue_on_network_hold())
+        self._dismiss_once()
+        held_until = self.c._queue_hold_until
+        self.assertTrue(self.c._network_hold_active())
+        self.assertEqual(self.c._queue_hold_until, held_until)
+
+    def test_every_queue_press_waits_for_the_hold(self):
+        self._dismiss_once()
+        for label in ("Post-login", "Queue"):
+            self.assertTrue(self.c._network_hold_blocks_play(label))
+        self.clock.return_value += 60.0
+        self.assertFalse(self.c._network_hold_blocks_play("Queue"))
 
     def test_only_the_event_play_press_waits_for_the_hold(self):
         self._dismiss_once()

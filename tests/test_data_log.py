@@ -226,6 +226,17 @@ class RicherConcedeRecordTest(unittest.TestCase):
         self.assertEqual(req["objects"]["300"]["name"], "Cat token 1/1 (from Temple of Enlightenment)")
         self.assertEqual(req["objects"]["301"]["name"], "Temple of Enlightenment")
 
+    def test_a_prompt_request_keeps_its_parameters(self):
+        # Shape copied from a live Player.log: PromptReq has no promptReq body.
+        request = {"type": "GREMessageType_PromptReq", "systemSeatIds": [1, 2],
+                   "msgId": 11, "gameStateId": 3,
+                   "prompt": {"promptId": 37, "parameters": [
+                       {"parameterName": "PlayerId", "type": "ParameterType_Reference",
+                        "reference": {"type": "ReferenceType_PlayerSeatId", "id": 2}}]}}
+        req = self._record(state=_concede_state(), pending_request=request)["pending_request"]
+        self.assertEqual(req["prompt_id"], 37)
+        self.assertEqual(req["body"]["parameters"][0]["reference"]["id"], 2)
+
     def test_a_priority_request_lists_the_castable_cards_by_name(self):
         actions = [{"actionType": "ActionType_Cast", "grpId": TEMPLE, "instanceId": 301,
                     "manaCost": [{"color": ["ManaColor_White"], "count": 1}]}] * 50
@@ -270,6 +281,9 @@ def _zones_state():
         card(440, TEMPLE, 37, owner=2),               # opponent graveyard
         card(450, TEMPLE, 31),                        # our hand, castable
         card(460, TEMPLE, 28),                        # our land: mana ability only
+        card(411, TEMPLE, 29, owner=2),               # the opponent's card in exile
+        card(461, TEMPLE, 28, owner=2),               # the opponent's permanent
+        {**card(462, TEMPLE, 28, owner=2), "controllerSeatId": 1},  # stolen: ours now
     ]
     extra = [
         {"zoneId": 31, "type": "ZoneType_Hand", "ownerSeatId": 1, "objectInstanceIds": [450]},
@@ -279,10 +293,10 @@ def _zones_state():
         {"zoneId": 36, "type": "ZoneType_Library", "ownerSeatId": 2, "objectInstanceIds": [601, 602]},
         {"zoneId": 33, "type": "ZoneType_Graveyard", "ownerSeatId": 1, "objectInstanceIds": [401, 402]},
         {"zoneId": 37, "type": "ZoneType_Graveyard", "ownerSeatId": 2, "objectInstanceIds": [440]},
-        {"zoneId": 29, "type": "ZoneType_Exile", "ownerSeatId": 1, "objectInstanceIds": [410]},
+        {"zoneId": 29, "type": "ZoneType_Exile", "objectInstanceIds": [410, 411, 412]},
         {"zoneId": 25, "type": "ZoneType_Pending", "objectInstanceIds": [430]},
         {"zoneId": 30, "type": "ZoneType_Limbo", "objectInstanceIds": [999]},
-        {"zoneId": 28, "type": "ZoneType_Battlefield", "ownerSeatId": 1, "objectInstanceIds": [460]},
+        {"zoneId": 28, "type": "ZoneType_Battlefield", "objectInstanceIds": [460, 461, 462]},
     ]
     actions = [
         {"seatId": 1, "action": {"actionType": "ActionType_Cast", "instanceId": 401, "grpId": TEMPLE}},
@@ -338,6 +352,20 @@ class ZoneBreakdownTest(unittest.TestCase):
 
     def test_limbo_is_left_out(self):
         self.assertFalse(any("limbo" in key for key in self.zones))
+
+    def test_shared_exile_is_split_by_owner(self):
+        # Arena's one exile zone holds both players' cards (no ownerSeatId).
+        self.assertEqual([c["instance_id"] for c in self.zones["exile"]], [410])
+        self.assertEqual([c["instance_id"] for c in self.zones["opponent_exile"]], [411])
+        counts = self.record["zone_counts"]
+        self.assertEqual((counts["exile"], counts["opponent_exile"]), (1, 1))
+        # 412 was never described (face down): counted, but for nobody.
+        self.assertEqual(counts["exile_unknown_owner"], 1)
+
+    def test_shared_battlefield_is_split_by_controller(self):
+        counts = self.record["zone_counts"]
+        # 462 belongs to the opponent but we control it.
+        self.assertEqual((counts["battlefield"], counts["opponent_battlefield"]), (2, 1))
 
     def test_zone_counts_cover_both_players(self):
         counts = self.record["zone_counts"]

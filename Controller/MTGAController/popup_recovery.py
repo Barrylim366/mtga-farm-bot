@@ -152,14 +152,27 @@ class PopupRecoveryMixin:
         self._network_error_streak = 0
         self._queue_hold_until = 0.0
 
+    def _network_hold_active(self):
+        return self._queue_hold_until > time.monotonic()
+
+    def _network_hold_blocks_play(self, label):
+        """True (and logged) when a Play press must wait out the backoff."""
+        if not self._network_hold_active():
+            return False
+        bot_logger.log_info(f"{label}: network-error backoff is running; not pressing Play.")
+        return True
+
     def _queue_on_network_hold(self):
-        """True (after a short sleep) while a network-error backoff is running."""
+        """True (after a short sleep) while a network-error backoff is running.
+
+        Only ever reads the deadline. Clearing it here raced the popup thread:
+        a new hold written between this read and a reset would have been lost.
+        """
         remaining = self._queue_hold_until - time.monotonic()
         if remaining <= 0:
-            if self._queue_hold_until and self._queue_hold_logged:
+            if self._queue_hold_logged:
+                self._queue_hold_logged = False
                 bot_logger.log_info("NETWORK_ERROR: backoff over; queueing again.")
-            self._queue_hold_until = 0.0
-            self._queue_hold_logged = False
             return False
         if not self._queue_hold_logged:
             self._queue_hold_logged = True

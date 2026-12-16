@@ -22,8 +22,10 @@ class FakeClock:
 
 class LaunchPlanTests(unittest.TestCase):
     def test_standalone_install_uses_its_launcher(self):
-        exe = r"D:\Games\MTGA\MTGA.exe"
-        launcher = os.path.join(r"D:\Games\MTGA", "MTGALauncher", "MTGALauncher.exe")
+        # Host-native paths, so this holds on macOS and Linux as well.
+        folder = os.path.join(tempfile.gettempdir(), "Games", "MTGA")
+        exe = os.path.join(folder, "MTGA.exe")
+        launcher = os.path.join(folder, "MTGALauncher", "MTGALauncher.exe")
         plan = arena_process.launch_plan(exe, exists=lambda p: p == launcher)
         self.assertEqual(plan, ("launcher", launcher))
 
@@ -132,6 +134,96 @@ class WaitForClientTests(unittest.TestCase):
             tail=lambda p: "Logged in successfully\nMainNav load in\n")
         self.assertIsNone(state)
         self.assertIn("did not reach Home", message)
+
+
+class RestartOwnershipTests(unittest.TestCase):
+    """The restart's hold on the UI, on a stand-in so no Tk window is built."""
+
+    def setUp(self):
+        from ui import MTGBotUI
+        self.UI = MTGBotUI
+        ui = Mock()
+        ui.bot_running = False
+        ui._arena_restart_cancel = None
+        ui._arena_restart_login = None
+        ui._arena_restart_play_deadline = None
+        ui._resuming_after_arena_restart = False
+        for name in ("_cancel_arena_restart", "_finish_arena_restart",
+                     "_resume_after_arena_restart", "_stop_bot", "_start_bot",
+                     "_on_start_bot_setup_check_done"):
+            setattr(ui, name, getattr(MTGBotUI, name).__get__(ui))
+        ui.__dict__["_play_limit_job"] = None
+        ui._manual_login_in_progress = Mock(return_value=False)
+        self.ui = ui
+        status = patch("ui.runtime_status")
+        self.status = status.start()
+        self.addCleanup(status.stop)
+        integrity = patch("ui.arena_integrity_problem", return_value=None)
+        integrity.start()
+        self.addCleanup(integrity.stop)
+
+    def test_stop_cancels_a_running_restart(self):
+        cancel = threading.Event()
+        login = Mock(_stop_requested=False)
+        self.ui._arena_restart_cancel = cancel
+        self.ui._arena_restart_login = login
+        self.ui.game = Mock()
+        self.ui._stop_bot()
+        self.assertTrue(cancel.is_set())
+        self.assertTrue(login._stop_requested)
+        self.assertIsNone(self.ui._arena_restart_cancel)
+        self.ui.game.stop.assert_not_called()
+        self.status.set_mode.assert_called_with("stopped", bot_state="arena_restart_cancelled")
+
+    def test_start_is_refused_while_a_restart_owns_the_ui(self):
+        self.ui._arena_restart_cancel = threading.Event()
+        self.ui._start_bot()
+        self.ui._run_arena_setup_check_async.assert_not_called()
+
+    def test_a_cancelled_restart_never_reports_back(self):
+        cancel = threading.Event()
+        self.ui._arena_restart_cancel = cancel
+        self.ui._cancel_arena_restart()
+        self.ui._set_running_state.reset_mock()
+        self.ui._finish_arena_restart(cancel, True, "Arena is back at Home.")
+        self.ui._set_running_state.assert_not_called()
+        self.ui._run_arena_setup_check_async.assert_not_called()
+
+    def test_success_resumes_with_the_sessions_deadline(self):
+        cancel = threading.Event()
+        self.ui._arena_restart_cancel = cancel
+        with patch("ui.time.monotonic", return_value=1000.0):
+            self.ui._arena_restart_play_deadline = 5000.0
+            self.ui._finish_arena_restart(cancel, True, "Arena is back at Home.")
+        self.assertTrue(self.ui._resuming_after_arena_restart)
+        self.ui._run_arena_setup_check_async.assert_called_once()
+        with patch("ui.threading.Thread"):
+            self.ui._on_start_bot_setup_check_done(True)
+        self.assertEqual(self.ui._play_deadline, 5000.0)
+        self.ui.config_manager.get_max_play_hours.assert_not_called()
+
+    def test_a_users_start_gets_a_fresh_deadline(self):
+        self.ui.config_manager.get_max_play_hours.return_value = 2
+        with patch("ui.threading.Thread"), patch("ui.time.monotonic", return_value=100.0):
+            self.ui._on_start_bot_setup_check_done(True)
+        self.assertEqual(self.ui._play_deadline, 100.0 + 2 * 3600)
+
+    def test_deadline_spent_during_the_restart_ends_the_session(self):
+        cancel = threading.Event()
+        self.ui._arena_restart_cancel = cancel
+        self.ui._arena_restart_play_deadline = 500.0
+        with patch("ui.time.monotonic", return_value=1000.0):
+            self.ui._finish_arena_restart(cancel, True, "Arena is back at Home.")
+        self.ui._announce_round_complete.assert_called_once_with(time_limit=True)
+        self.ui._run_arena_setup_check_async.assert_not_called()
+
+    def test_failure_leaves_the_bot_stopped(self):
+        cancel = threading.Event()
+        self.ui._arena_restart_cancel = cancel
+        self.ui._finish_arena_restart(cancel, False, "Arena could not be closed.")
+        self.ui._set_running_state.assert_called_with(False)
+        self.ui._run_arena_setup_check_async.assert_not_called()
+        self.status.set_mode.assert_called_with("stopped", bot_state="arena_restart_failed")
 
 
 class RestartBudgetTests(unittest.TestCase):
