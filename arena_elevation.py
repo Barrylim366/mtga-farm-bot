@@ -45,13 +45,16 @@ CLOSE_TIMEOUT_SEC = 90.0
 DIRECT_CLOSE_GRACE_SEC = 5.0
 
 # Run by the elevated task. Fixed text: no parameters, nothing read from disk.
+# It notes the Arena processes running when it starts and only ever waits on
+# and ends those: the bot reopens Arena as soon as the old one is gone, and a
+# fresh name lookup at the end would have ended the new client too.
 CLOSE_ARENA_SCRIPT = (
     "$p = @(Get-Process -Name MTGA -ErrorAction SilentlyContinue);"
     "foreach ($x in $p) { [void]$x.CloseMainWindow() };"
     f"$deadline = (Get-Date).AddSeconds({_HELPER_GRACE_SEC});"
-    "while ((Get-Process -Name MTGA -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline))"
+    "while (@($p | Where-Object { -not $_.HasExited }).Count -and ((Get-Date) -lt $deadline))"
     " { Start-Sleep -Milliseconds 500 };"
-    "Get-Process -Name MTGA -ErrorAction SilentlyContinue | Stop-Process -Force"
+    "foreach ($x in $p) { if (-not $x.HasExited) { $x.Kill() } }"
 )
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -96,6 +99,53 @@ def install_script(user: str) -> str:
     )
 
 
+def _token_elevation_type() -> int | None:
+    """This process's TOKEN_ELEVATION_TYPE: 1 default, 2 full, 3 limited."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        # Own handles with explicit argument types: the pseudo-handle of the
+        # current process overflows ctypes' default int conversion.
+        advapi32 = ctypes.WinDLL("advapi32")
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        advapi32.GetTokenInformation.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+            return None
+        try:
+            value = wintypes.DWORD()
+            size = wintypes.DWORD()
+            if not advapi32.GetTokenInformation(token, 18, ctypes.byref(value),  # TokenElevationType
+                                                ctypes.sizeof(value), ctypes.byref(size)):
+                return None
+            return int(value.value)
+        finally:
+            kernel32.CloseHandle(token)
+    except Exception:
+        return None
+
+
+def account_can_elevate(elevation_type: Callable[[], int | None] = _token_elevation_type) -> bool:
+    """False when this account has no administrator token to run the helper with.
+
+    A "limited" token belongs to an administrator running at the normal level:
+    "run with highest privileges" then really runs elevated. A standard account
+    has a plain ("default") token. If an administrator's password approves the
+    install, the task still runs as the standard account, at the normal level,
+    and can never close an elevated Arena -- which on such an account runs as
+    the administrator, so the bot cannot close it either. An unreadable type
+    is not guessed at.
+    """
+    kind = elevation_type()
+    return kind is None or kind in (2, 3)
+
+
 def helper_installed(run: Callable = subprocess.run) -> bool:
     try:
         result = run(["schtasks.exe", "/query", "/tn", TASK_NAME],
@@ -107,6 +157,8 @@ def helper_installed(run: Callable = subprocess.run) -> bool:
 
 def install_helper(run: Callable = subprocess.run) -> tuple[bool, str]:
     """Register the task; Windows shows its admin prompt. Blocks until answered."""
+    if not account_can_elevate():
+        return False, STANDARD_ACCOUNT
     inner = _encode(install_script(current_user()))
     outer = (
         "Start-Process -FilePath powershell.exe -Verb RunAs -Wait -WindowStyle Hidden "
@@ -155,6 +207,12 @@ def arena_is_elevated_above_us() -> bool:
     except Exception:
         return False
 
+
+# Why the helper is not offered on a standard (non-administrator) account.
+STANDARD_ACCOUNT = (
+    "this Windows account is not an administrator, so neither the bot nor a helper "
+    "task running as it can close an Arena that was opened as administrator"
+)
 
 # lower_arena's message when Arena could not be closed directly and no helper
 # task is installed to do it.

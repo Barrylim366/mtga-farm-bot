@@ -58,15 +58,39 @@ class HelperTaskTests(unittest.TestCase):
         self.assertFalse(arena_elevation.run_helper(missing))
         self.assertEqual(ok.call_args.args[0][:3], ["schtasks.exe", "/run", "/tn"])
 
+    def test_only_an_administrator_account_can_use_the_helper(self):
+        self.assertTrue(arena_elevation.account_can_elevate(lambda: 3))    # admin, normal level
+        self.assertTrue(arena_elevation.account_can_elevate(lambda: 2))    # already elevated
+        self.assertFalse(arena_elevation.account_can_elevate(lambda: 1))   # standard account
+        self.assertTrue(arena_elevation.account_can_elevate(lambda: None)) # unreadable: not guessed
+
+    def test_a_standard_account_is_never_sent_to_the_admin_prompt(self):
+        run = Mock()
+        with patch("arena_elevation.account_can_elevate", return_value=False):
+            installed, message = arena_elevation.install_helper(run)
+        self.assertEqual((installed, message), (False, arena_elevation.STANDARD_ACCOUNT))
+        run.assert_not_called()
+
+    def test_the_helper_only_ends_the_processes_it_found(self):
+        # The bot reopens Arena as soon as the old one is gone; a fresh name
+        # lookup at the end would end the new client too.
+        script = arena_elevation.CLOSE_ARENA_SCRIPT
+        self.assertEqual(script.count("Get-Process"), 1)
+        self.assertTrue(script.startswith("$p = @(Get-Process -Name MTGA"))
+        self.assertNotIn("Stop-Process", script)
+        self.assertIn("foreach ($x in $p) { if (-not $x.HasExited) { $x.Kill() } }", script)
+
     def test_a_declined_admin_prompt_installs_nothing(self):
         run = Mock(return_value=SimpleNamespace(returncode=1))
-        installed, message = arena_elevation.install_helper(run)
+        with patch("arena_elevation.account_can_elevate", return_value=True):
+            installed, message = arena_elevation.install_helper(run)
         self.assertFalse(installed)
         self.assertIn("declined", message)
 
     def test_install_is_confirmed_by_querying_the_task(self):
         run = Mock(return_value=SimpleNamespace(returncode=0))
-        self.assertEqual(arena_elevation.install_helper(run), (True, "helper task installed"))
+        with patch("arena_elevation.account_can_elevate", return_value=True):
+            self.assertEqual(arena_elevation.install_helper(run), (True, "helper task installed"))
         self.assertIn("-Verb RunAs", run.call_args_list[0].args[0][-1])
 
 
@@ -171,6 +195,9 @@ class StartOfferTests(unittest.TestCase):
         installed = patch("ui.arena_elevation.helper_installed", return_value=False)
         self.installed = installed.start()
         self.addCleanup(installed.stop)
+        admin = patch("ui.arena_elevation.account_can_elevate", return_value=True)
+        admin.start()
+        self.addCleanup(admin.stop)
 
     def run_worker(self, lower_result, install=(True, "helper task installed")):
         args = self.thread.call_args.kwargs["args"]
@@ -207,6 +234,15 @@ class StartOfferTests(unittest.TestCase):
         installer.assert_called_once()
         self.assertIs(lower.call_args.kwargs["helper"], arena_elevation.run_helper)
         self.ui._start_bot.assert_called_once()
+
+    def test_a_standard_account_is_told_to_reopen_arena_itself(self):
+        self.messagebox.askyesno.return_value = True
+        self.ui._offer_arena_lowering()
+        with patch("ui.arena_elevation.account_can_elevate", return_value=False):
+            self.run_worker((None, arena_elevation.NEEDS_HELPER))
+        self.assertEqual(self.messagebox.askyesno.call_count, 1)     # no helper offer
+        self.messagebox.showerror.assert_called_once()
+        self.assertIn("not an administrator", self.messagebox.showerror.call_args.args[1])
 
     def test_a_declined_install_shows_the_error(self):
         self.messagebox.askyesno.return_value = True

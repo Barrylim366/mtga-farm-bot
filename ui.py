@@ -4839,6 +4839,17 @@ class MTGBotUI(tk.Tk):
             self._start_bot()
             return
         bot_logger.log_error(f"ARENA_ELEVATION: {message}")
+        if needs_helper and not arena_elevation.account_can_elevate():
+            # A helper task would run as this standard account and could not
+            # close Arena either: do not offer something that cannot work.
+            messagebox.showerror(
+                "Arena Integrity",
+                "Windows did not let the bot close the elevated Arena, and this Windows "
+                "account is not an administrator, so a helper task cannot do it either.\n\n"
+                "Close Arena and open it again yourself, then press Start.",
+                parent=self,
+            )
+            return
         if needs_helper and messagebox.askyesno(
             "Arena Integrity",
             "Windows did not let the bot close the elevated Arena. This happens when "
@@ -5121,6 +5132,13 @@ class MTGBotUI(tk.Tk):
                 log_path, should_stop=cancel.is_set, helper=helper)
             if cancel.is_set():
                 return cancelled
+            if state is None and message == arena_elevation.NEEDS_HELPER \
+                    and not arena_elevation.account_can_elevate():
+                return False, (
+                    "Arena was updated and came back as administrator, and this Windows "
+                    "account is not an administrator, so the bot cannot close it. Close "
+                    "and reopen Arena, then press Start."
+                )
             if state is None and message == arena_elevation.NEEDS_HELPER:
                 return False, (
                     "Arena was updated and came back as administrator, and Windows did not "
