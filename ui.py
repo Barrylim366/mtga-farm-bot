@@ -16,6 +16,7 @@ import account_login
 import overlay
 import runtime_status
 import arena_process
+import arena_elevation
 from bot_behavior import match_timeout_minutes as normalize_match_timeout
 from bot_behavior import DEFAULT_MAX_PLAY_HOURS, parse_max_play_hours
 import shutdown_scheduler
@@ -4776,6 +4777,81 @@ class MTGBotUI(tk.Tk):
             pass
         return False
 
+    def _offer_arena_lowering(self) -> bool:
+        """Start found Arena elevated: offer to reopen it at the bot's level.
+
+        True when the offer was taken (the reopen then runs on a worker and
+        presses Start itself); False to show the plain integrity error.
+        """
+        text = (
+            "MTG Arena is running as administrator. The launcher does this after it "
+            "installs an update, and Windows then discards the bot's clicks.\n\n"
+            "Close Arena and reopen it at the normal level now, then start the bot?"
+        )
+        if not messagebox.askyesno("Arena Integrity", text, parent=self):
+            return False
+        self._begin_arena_lowering(install_helper=False)
+        return True
+
+    def _begin_arena_lowering(self, install_helper: bool) -> None:
+        cancel = threading.Event()
+        self._arena_restart_cancel = cancel
+        self._set_running_state(True)
+        self._set_status("Status: Reopening Arena", running=True)
+        self._set_startup_loading(True, "Reopening Arena")
+        log_path = self.config_manager.get_log_path() or ""
+        threading.Thread(
+            target=self._arena_lowering_worker,
+            args=(log_path, cancel, install_helper),
+            name="arena-lowering",
+            daemon=True,
+        ).start()
+
+    def _arena_lowering_worker(self, log_path: str, cancel, install_helper: bool) -> None:
+        import bot_logger
+        ok, needs_helper, message = False, False, "Reopening Arena did not finish."
+        try:
+            if install_helper:
+                installed, install_message = arena_elevation.install_helper()
+                bot_logger.log_info(f"ARENA_ELEVATION: {install_message}")
+                if not installed:
+                    message = f"The helper task was not installed: {install_message}."
+                    self.after(0, lambda: self._finish_arena_lowering(cancel, False, message))
+                    return
+            helper = arena_elevation.run_helper if arena_elevation.helper_installed() else None
+            state, detail = arena_elevation.lower_arena(log_path, should_stop=cancel.is_set, helper=helper)
+            ok = state is not None
+            needs_helper = detail == arena_elevation.NEEDS_HELPER
+            message = detail if ok else f"Reopening Arena failed: {detail}."
+        except Exception as exc:
+            message = f"Reopening Arena failed: {exc}"
+        self.after(0, lambda: self._finish_arena_lowering(cancel, ok, message, needs_helper))
+
+    def _finish_arena_lowering(self, cancel, ok: bool, message: str, needs_helper: bool = False) -> None:
+        import bot_logger
+        if cancel.is_set() or self._arena_restart_cancel is not cancel:
+            return
+        self._arena_restart_cancel = None
+        self._set_startup_loading(False)
+        self._set_running_state(False)
+        if ok:
+            bot_logger.log_info(f"ARENA_ELEVATION: {message} Starting the bot.")
+            self._start_bot()
+            return
+        bot_logger.log_error(f"ARENA_ELEVATION: {message}")
+        if needs_helper and messagebox.askyesno(
+            "Arena Integrity",
+            "Windows did not let the bot close the elevated Arena. This happens when "
+            "Arena was started by a scheduled task.\n\n"
+            "The bot can close it with a small helper task that Windows asks you to "
+            "approve once (an admin prompt). The task only closes Arena, and the bot "
+            "uses it again later without asking.\n\nInstall the helper and reopen Arena now?",
+            parent=self,
+        ):
+            self._begin_arena_lowering(install_helper=True)
+            return
+        messagebox.showerror("Arena Integrity", message, parent=self)
+
     def _start_bot(self):
         if self.bot_running:
             return
@@ -4796,6 +4872,8 @@ class MTGBotUI(tk.Tk):
         # a "Low" mandatory label ran at Low against a Medium Arena.
         integrity_problem = arena_integrity_problem()
         if integrity_problem:
+            if arena_elevation.arena_is_elevated_above_us() and self._offer_arena_lowering():
+                return
             messagebox.showerror("Arena Integrity", integrity_problem, parent=self)
             return
 
@@ -5035,6 +5113,24 @@ class MTGBotUI(tk.Tk):
         if state is None:
             return False, message
         bot_logger.log_info(f"ARENA_RESTART: {message}")
+        if arena_elevation.arena_is_elevated_above_us():
+            # After installing an update the launcher opens Arena as
+            # administrator, where the bot's input is silently discarded.
+            helper = arena_elevation.run_helper if arena_elevation.helper_installed() else None
+            state, message = arena_elevation.lower_arena(
+                log_path, should_stop=cancel.is_set, helper=helper)
+            if cancel.is_set():
+                return cancelled
+            if state is None and message == arena_elevation.NEEDS_HELPER:
+                return False, (
+                    "Arena was updated and came back as administrator, and Windows did not "
+                    "let the bot close it. Close and reopen Arena, then press Start; press "
+                    "Start with Arena still elevated to install the helper task that fixes "
+                    "this unattended."
+                )
+            if state is None:
+                return False, f"Arena came back as administrator and reopening it failed: {message}"
+            bot_logger.log_info(f"ARENA_RESTART: reopened at the normal level; {message}")
         # Home's own notifications and animations settle first; the bot's
         # popup recovery handles anything still left once it is running.
         if cancel.wait(self._ARENA_RESTART_SETTLE_SEC):
