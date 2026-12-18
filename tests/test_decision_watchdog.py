@@ -48,6 +48,28 @@ class DecisionWatchdogTest(unittest.TestCase):
         self.assertEqual(self.w.describe()["age_sec"], 30)
         self.assertEqual(self.w.pending.kind, "blockers")
 
+    def test_the_last_local_request_is_kept_for_the_data_log(self):
+        self.request("ActionsAvailableReq", {"actions": [{"instanceId": 5}]}, msg_id=7)
+        self.assertEqual(self.w.last_local_request["msgId"], 7)
+        # Priority still has no replayable request: the resume path depends on it.
+        self.assertIsNone(self.w.pending.request)
+        self.request("SelectNReq", {"sourceId": 9}, msg_id=8)
+        self.assertEqual(self.w.last_local_request["msgId"], 8)
+
+    def test_an_opponent_request_does_not_replace_ours(self):
+        self.request("SelectNReq", {"sourceId": 9}, msg_id=8)
+        self.request("SelectNReq", {"sourceId": 9}, seat=2, msg_id=9)
+        self.assertEqual(self.w.last_local_request["msgId"], 8)
+
+    def test_the_last_local_request_is_forgotten_with_the_match(self):
+        self.request("SelectNReq", msg_id=8)
+        self.w.observe_requests({"greToClientEvent": {"greToClientMessages": []}},
+                                "other-match", 1, self.state["turnInfo"])
+        self.assertIsNone(self.w.last_local_request)
+        self.request("SelectNReq", msg_id=9)
+        self.w.reset("bot stopped")
+        self.assertIsNone(self.w.last_local_request)
+
     def test_each_explicit_decision_overrides_stale_opponent_priority(self):
         for short in (*REQUESTS, "OptionalActionReq"):
             with self.subTest(short=short):
@@ -170,6 +192,34 @@ class DecisionWatchdogTest(unittest.TestCase):
         self.request()
         self.state["turnInfo"]["step"] = "Step_CombatDamage"
         self.assertIsNone(self.w.observe_state("match", 1, self.state))
+
+    def test_shared_prompt_while_opponent_mulligans_is_not_our_decision(self):
+        # 12 Dec 03:28: we kept, MTGA sent our seat the opponent's decision and
+        # a promptId 37 notice to both seats; the notice armed the watchdog and
+        # the bot conceded 30 s into the opponent's mulligan.
+        self.state = {"gameStateId": 3, "turnInfo": {"activePlayer": 1, "decisionPlayer": 1},
+                      "players": [{"systemSeatNumber": 1, "timerIds": [4]}],
+                      "gameObjects": [], "zones": []}
+        self.w.observe_requests({"greToClientEvent": {"greToClientMessages": [{
+            "type": "GREMessageType_MulliganReq", "systemSeatIds": [1], "mulliganReq": {}}]}},
+            "match", 1, self.state["turnInfo"])
+        self.assertIsNotNone(self.w.observe_state("match", 1, self.state))
+        self.state["turnInfo"]["decisionPlayer"] = 2
+        self.state["players"][0]["pendingMessageType"] = "ClientMessageType_PromptResp"
+        self.w.observe_requests({"greToClientEvent": {"greToClientMessages": [
+            {"type": "GREMessageType_GameStateMessage", "systemSeatIds": [1], "gameStateId": 3,
+             "gameStateMessage": {"turnInfo": {"activePlayer": 1, "decisionPlayer": 2}}},
+            {"type": "GREMessageType_PromptReq", "systemSeatIds": [1, 2], "gameStateId": 3,
+             "prompt": {"promptId": 37, "parameters": [{"parameterName": "PlayerId",
+                        "reference": {"type": "ReferenceType_PlayerSeatId", "id": 1}}]}},
+        ]}}, "match", 1, self.state["turnInfo"])
+        self.assertIsNone(self.w.observe_state("match", 1, self.state))
+        self.assertIsNone(self.w.pending)
+
+    def test_prompt_sent_only_to_us_is_still_our_decision(self):
+        self.request("PromptReq", {"promptId": 99})
+        self.assertIsNotNone(self.w.pending)
+        self.assertEqual(self.w.pending.kind, "prompt")
 
 
 class RevocableInputTest(unittest.TestCase):
@@ -394,6 +444,79 @@ class WatchdogControllerIntegrationTest(unittest.TestCase):
         self.assertEqual(self.c._Controller__stall_context_started_at, 100)
         self.assertEqual(self.timer.call_args.args[0], 30)
         self.assertEqual(self.c._Controller__decision_watchdog.pending.kind, "blockers")
+
+    def _set_step(self, step):
+        state = copy.deepcopy(self.state)
+        state["turnInfo"]["step"] = step
+        self.c.updated_game_state = GameState(state)
+
+    def _arm_assign_damage(self, step):
+        self._set_step(step)
+        self.c._Controller__log_callback(self.c.patterns["assign_damage"], "{}")
+        self.assertTrue(self.c._Controller__assign_damage_in_progress)
+
+    def _done_button_moves_game_to(self, next_step):
+        self.c._ensure_arena_region = Mock(return_value=(0, 0, 1920, 1080))
+        self.c._locate_image_center = Mock(return_value=None)
+        self.c._locate_image_center_in_rescaled_region = Mock(return_value=None)
+        self.c._map_abs_point_to_arena = Mock(return_value=((960, 870), "arena_relative_1920_direct"))
+        self.c._write_assign_damage_debug_bundle = Mock()
+        self.c._click_abs = Mock(side_effect=lambda *_: self._set_step(next_step))
+
+    def test_first_strike_damage_assignment_is_answered(self):
+        # 5 Dec 23:22: the handler aborted in Step_FirstStrikeDamage ("combat
+        # damage step no longer active") and the open request was conceded.
+        self._arm_assign_damage("Step_FirstStrikeDamage")
+        self._done_button_moves_game_to("Step_CombatDamage")
+        with patch("Controller.MTGAController.Controller.time.sleep"):
+            self.c.click_assign_damage_done()
+        # One click: first strike -> regular damage counts as done, even though
+        # Step_CombatDamage is a damage step too.
+        self.c._click_abs.assert_called_once()
+        self.c._write_assign_damage_debug_bundle.assert_not_called()
+        self.assertFalse(self.c._Controller__assign_damage_in_progress)
+
+    def test_regular_damage_request_during_first_strike_confirmation_is_answered(self):
+        # Accepting first strike's Done moves on to regular damage, and that
+        # step's own AssignDamageReq can arrive before the first handler has
+        # confirmed. It used to be dropped as a duplicate and left unanswered.
+        self._arm_assign_damage("Step_FirstStrikeDamage")
+        self._done_button_moves_game_to("Step_CombatDamage")
+
+        def click(*_):
+            self._set_step("Step_CombatDamage")
+            self.c._Controller__log_callback(self.c.patterns["assign_damage"], "{}")
+        self.c._click_abs = Mock(side_effect=click)
+        arms = self.timer.call_count
+        with patch("Controller.MTGAController.Controller.time.sleep"):
+            self.c._Controller__run_assign_damage_done()
+        self.c._click_abs.assert_called_once()
+        # Re-armed for the regular damage step.
+        self.assertEqual(self.timer.call_count, arms + 1)
+        self.assertTrue(self.c._Controller__assign_damage_in_progress)
+        self.assertEqual(self.c._Controller__assign_damage_step, "Step_CombatDamage")
+        self.assertFalse(self.c._Controller__assign_damage_followup)
+
+    def test_same_step_duplicate_is_still_ignored(self):
+        self._arm_assign_damage("Step_CombatDamage")
+        arms = self.timer.call_count
+        self.c._Controller__log_callback(self.c.patterns["assign_damage"], "{}")
+        self.assertEqual(self.timer.call_count, arms)
+        self.assertFalse(self.c._Controller__assign_damage_followup)
+
+    def test_regular_damage_assignment_still_completes_on_step_change(self):
+        self._arm_assign_damage("Step_CombatDamage")
+        self._done_button_moves_game_to("Step_CombatEnd")
+        with patch("Controller.MTGAController.Controller.time.sleep"):
+            self.c.click_assign_damage_done()
+        self.c._click_abs.assert_called_once()
+        self.c._write_assign_damage_debug_bundle.assert_not_called()
+
+    def test_assign_damage_outside_a_damage_step_is_not_clicked(self):
+        self._arm_assign_damage("Step_DeclareBlock")
+        self._done_button_moves_game_to("Step_CombatDamage")
+        self.c.click_assign_damage_done()
+        self.c._click_abs.assert_not_called()
 
     def test_unknown_standalone_request_is_observed_without_a_gameplay_handler(self):
         payload = {"greToClientEvent": {"greToClientMessages": [{

@@ -15,6 +15,8 @@ import account_balances
 import account_login
 import overlay
 import runtime_status
+import arena_process
+import arena_elevation
 from bot_behavior import match_timeout_minutes as normalize_match_timeout
 from bot_behavior import DEFAULT_MAX_PLAY_HOURS, parse_max_play_hours
 import shutdown_scheduler
@@ -2448,6 +2450,16 @@ class MTGBotUI(tk.Tk):
         super().__init__()
 
         self._controller_lock = threading.RLock()
+        # Arena restarts the bot carried out on its own (monotonic times), for
+        # the budget in _accept_arena_restart.
+        self._arena_restart_times = []
+        self._arena_restart_lock = threading.Lock()
+        # Set while a restart owns the UI; Stop cancels it (see
+        # _restart_arena_and_resume).
+        self._arena_restart_cancel = None
+        self._arena_restart_login = None
+        self._arena_restart_play_deadline = None
+        self._resuming_after_arena_restart = False
         self.config_manager = ConfigManager()
         # Arena's daily reset decides which day the quest/win counters belong to,
         # so set it before anything reads daily_progress.
@@ -2824,7 +2836,7 @@ class MTGBotUI(tk.Tk):
     def _poll_stop_hotkey(self):
         if self._stop_hotkey_requested.is_set():
             self._stop_hotkey_requested.clear()
-            if self.bot_running:
+            if self.bot_running or getattr(self, "_arena_restart_cancel", None) is not None:
                 self._stop_bot()
         self.after(50, self._poll_stop_hotkey)
 
@@ -4765,8 +4777,97 @@ class MTGBotUI(tk.Tk):
             pass
         return False
 
+    def _offer_arena_lowering(self) -> bool:
+        """Start found Arena elevated: offer to reopen it at the bot's level.
+
+        True when the offer was taken (the reopen then runs on a worker and
+        presses Start itself); False to show the plain integrity error.
+        """
+        text = (
+            "MTG Arena is running as administrator. The launcher does this after it "
+            "installs an update, and Windows then discards the bot's clicks.\n\n"
+            "Close Arena and reopen it at the normal level now, then start the bot?"
+        )
+        if not messagebox.askyesno("Arena Integrity", text, parent=self):
+            return False
+        self._begin_arena_lowering(install_helper=False)
+        return True
+
+    def _begin_arena_lowering(self, install_helper: bool) -> None:
+        cancel = threading.Event()
+        self._arena_restart_cancel = cancel
+        self._set_running_state(True)
+        self._set_status("Status: Reopening Arena", running=True)
+        self._set_startup_loading(True, "Reopening Arena")
+        log_path = self.config_manager.get_log_path() or ""
+        threading.Thread(
+            target=self._arena_lowering_worker,
+            args=(log_path, cancel, install_helper),
+            name="arena-lowering",
+            daemon=True,
+        ).start()
+
+    def _arena_lowering_worker(self, log_path: str, cancel, install_helper: bool) -> None:
+        import bot_logger
+        ok, needs_helper, message = False, False, "Reopening Arena did not finish."
+        try:
+            if install_helper:
+                installed, install_message = arena_elevation.install_helper()
+                bot_logger.log_info(f"ARENA_ELEVATION: {install_message}")
+                if not installed:
+                    message = f"The helper task was not installed: {install_message}."
+                    self.after(0, lambda: self._finish_arena_lowering(cancel, False, message))
+                    return
+            helper = arena_elevation.run_helper if arena_elevation.helper_installed() else None
+            state, detail = arena_elevation.lower_arena(log_path, should_stop=cancel.is_set, helper=helper)
+            ok = state is not None
+            needs_helper = detail == arena_elevation.NEEDS_HELPER
+            message = detail if ok else f"Reopening Arena failed: {detail}."
+        except Exception as exc:
+            message = f"Reopening Arena failed: {exc}"
+        self.after(0, lambda: self._finish_arena_lowering(cancel, ok, message, needs_helper))
+
+    def _finish_arena_lowering(self, cancel, ok: bool, message: str, needs_helper: bool = False) -> None:
+        import bot_logger
+        if cancel.is_set() or self._arena_restart_cancel is not cancel:
+            return
+        self._arena_restart_cancel = None
+        self._set_startup_loading(False)
+        self._set_running_state(False)
+        if ok:
+            bot_logger.log_info(f"ARENA_ELEVATION: {message} Starting the bot.")
+            self._start_bot()
+            return
+        bot_logger.log_error(f"ARENA_ELEVATION: {message}")
+        if needs_helper and not arena_elevation.account_can_elevate():
+            # A helper task would run as this standard account and could not
+            # close Arena either: do not offer something that cannot work.
+            messagebox.showerror(
+                "Arena Integrity",
+                "Windows did not let the bot close the elevated Arena, and this Windows "
+                "account is not an administrator, so a helper task cannot do it either.\n\n"
+                "Close Arena and open it again yourself, then press Start.",
+                parent=self,
+            )
+            return
+        if needs_helper and messagebox.askyesno(
+            "Arena Integrity",
+            "Windows did not let the bot close the elevated Arena. This happens when "
+            "Arena was started by a scheduled task.\n\n"
+            "The bot can close it with a small helper task that Windows asks you to "
+            "approve once (an admin prompt). The task only closes Arena, and the bot "
+            "uses it again later without asking.\n\nInstall the helper and reopen Arena now?",
+            parent=self,
+        ):
+            self._begin_arena_lowering(install_helper=True)
+            return
+        messagebox.showerror("Arena Integrity", message, parent=self)
+
     def _start_bot(self):
         if self.bot_running:
+            return
+        if self._arena_restart_cancel is not None:
+            # The restart presses Start itself once Arena is back; Stop cancels it.
             return
         if self._manual_login_in_progress():
             messagebox.showinfo(
@@ -4782,6 +4883,8 @@ class MTGBotUI(tk.Tk):
         # a "Low" mandatory label ran at Low against a Medium Arena.
         integrity_problem = arena_integrity_problem()
         if integrity_problem:
+            if arena_elevation.arena_is_elevated_above_us() and self._offer_arena_lowering():
+                return
             messagebox.showerror("Arena Integrity", integrity_problem, parent=self)
             return
 
@@ -4803,13 +4906,22 @@ class MTGBotUI(tk.Tk):
         )
 
     def _on_start_bot_setup_check_done(self, setup_ok: bool) -> None:
+        resuming = self._resuming_after_arena_restart
+        self._resuming_after_arena_restart = False
+        kept_deadline = self._arena_restart_play_deadline
+        self._arena_restart_play_deadline = None
         if not setup_ok:
             self._set_startup_loading(False)
             return
         self.bot_running = True
         self._play_run_token = object()
-        hours = self.config_manager.get_max_play_hours()
-        self._play_deadline = time.monotonic() + hours * 3600 if hours else None
+        if resuming:
+            # An automatic restart keeps the session's deadline; only a Start
+            # the user presses opens a new max-play-hours window.
+            self._play_deadline = kept_deadline
+        else:
+            hours = self.config_manager.get_max_play_hours()
+            self._play_deadline = time.monotonic() + hours * 3600 if hours else None
         self._poll_play_time_limit(self._play_run_token)
         self._set_running_state(True)
         self._set_startup_loading(True, self._STARTUP_TEXT_CARDS)
@@ -4846,6 +4958,259 @@ class MTGBotUI(tk.Tk):
             self._announce_round_complete(time_limit=True)
         elif "account" in str(reason or "").lower() and "complet" in str(reason or "").lower():
             self._announce_round_complete()
+
+    # At most this many unattended Arena restarts per window. A refusal that
+    # survives two restarts is not one a third will fix, and a restart loop
+    # would hide the problem instead of leaving the bot stopped for a person
+    # (or the scheduler) to see.
+    _ARENA_RESTART_BUDGET = 2
+    _ARENA_RESTART_WINDOW_SEC = 6 * 3600
+    _ARENA_RESTART_SETTLE_SEC = 20.0
+
+    def _accept_arena_restart(self, controller, token, reason) -> bool:
+        """Controller thread: claim a restart from the budget and schedule it."""
+        import bot_logger
+        if not self.bot_running or token is not self._play_run_token:
+            return False
+        now = time.monotonic()
+        with self._arena_restart_lock:
+            recent = [t for t in self._arena_restart_times
+                      if now - t < self._ARENA_RESTART_WINDOW_SEC]
+            if len(recent) >= self._ARENA_RESTART_BUDGET:
+                self._arena_restart_times = recent
+                bot_logger.log_error(
+                    f"ARENA_RESTART: not restarting ({reason}); already restarted "
+                    f"{len(recent)} time(s) in the last "
+                    f"{self._ARENA_RESTART_WINDOW_SEC // 3600} hours. Continuing to back off."
+                )
+                return False
+            recent.append(now)
+            self._arena_restart_times = recent
+        self.after(0, lambda: self._restart_arena_and_resume(controller, token, reason))
+        return True
+
+    def _restart_arena_and_resume(self, controller, token, reason) -> None:
+        """Tk thread: stop the session, then restart Arena on a worker thread.
+
+        The whole session is restarted, not just Arena: the bot's log reader
+        holds the old Player.log open and Arena starts a new one, so a fresh
+        Start is the only way every part of the bot sees the new client. It is
+        what a person would do: Stop, restart Arena, Start.
+
+        The restart owns the UI until it settles: Start and the Account
+        Manager's Log In stay blocked, and Stop (button, mouse-wheel hotkey or
+        closing the window) cancels it before its next step.
+        """
+        import bot_logger
+        if not self.bot_running or token is not self._play_run_token:
+            return
+        with self._controller_lock:
+            if self._controller is not controller:
+                return
+        log_path = getattr(controller, "_log_path", "") or ""
+        account = None
+        try:
+            name = controller._current_account_config_name()
+            if name:
+                for entry in controller._load_accounts_from_dirs():
+                    if str(entry.get("name", "")).strip() == name:
+                        account = entry
+                        break
+        except Exception as exc:
+            bot_logger.log_error(f"ARENA_RESTART: could not look up the current account: {exc}")
+        # The session resumes with the play-time deadline it already had; a
+        # restart must not hand it a fresh max-play-hours window.
+        play_deadline = self._play_deadline
+        bot_logger.log_error(f"ARENA_RESTART: {reason}; stopping the session to restart Arena.")
+        self._stop_bot()
+        cancel = threading.Event()
+        self._arena_restart_cancel = cancel
+        self._arena_restart_play_deadline = play_deadline
+        try:
+            # Not "stopped": the scheduler restarts a bot that reports stopped.
+            runtime_status.set_mode("arena_restart", bot_state="arena_restart")
+            runtime_status.set_intentional_wait(
+                arena_process.WINDOW_TIMEOUT_SEC + arena_process.READY_TIMEOUT_SEC + 300,
+                "arena_restart",
+            )
+            runtime_status.set_recovery_reason("arena_restart")
+        except Exception:
+            pass
+        # Start disabled, Stop enabled: Stop now means "cancel the restart".
+        self._set_running_state(True)
+        self._set_status("Status: Restarting Arena", running=True)
+        self._set_startup_loading(True, "Restarting Arena")
+        threading.Thread(
+            target=self._arena_restart_worker,
+            args=(log_path, account, cancel),
+            name="arena-restart",
+            daemon=True,
+        ).start()
+
+    def _cancel_arena_restart(self) -> bool:
+        """Tk thread: cancel a running restart. True if there was one."""
+        cancel = self._arena_restart_cancel
+        if cancel is None:
+            return False
+        import bot_logger
+        cancel.set()
+        self._arena_restart_cancel = None
+        self._arena_restart_play_deadline = None
+        login = self._arena_restart_login
+        if login is not None:
+            login._stop_requested = True
+        bot_logger.log_info("ARENA_RESTART: cancelled by Stop.")
+        try:
+            runtime_status.clear_intentional_wait()
+            runtime_status.set_mode("stopped", bot_state="arena_restart_cancelled")
+        except Exception:
+            pass
+        self._set_startup_loading(False)
+        return True
+
+    def _arena_restart_worker(self, log_path: str, account, cancel) -> None:
+        ok, message = False, "The Arena restart did not finish."
+        try:
+            ok, message = self._restart_arena_steps(log_path, account, cancel)
+        except Exception as exc:
+            message = f"The Arena restart failed: {exc}"
+        self.after(0, lambda: self._finish_arena_restart(cancel, ok, message))
+
+    def _finish_arena_restart(self, cancel, ok: bool, message: str) -> None:
+        """Tk thread: only the restart that still owns the UI may report back."""
+        import bot_logger
+        self._arena_restart_login = None
+        if cancel.is_set() or self._arena_restart_cancel is not cancel:
+            return
+        self._arena_restart_cancel = None
+        self._set_startup_loading(False)
+        self._set_running_state(False)
+        if ok:
+            bot_logger.log_info(f"ARENA_RESTART: {message} Starting the bot again.")
+            self._resume_after_arena_restart()
+            return
+        self._arena_restart_play_deadline = None
+        bot_logger.log_error(f"ARENA_RESTART: {message} The bot stays stopped.")
+        try:
+            runtime_status.clear_intentional_wait()
+            runtime_status.set_mode("stopped", bot_state="arena_restart_failed")
+        except Exception:
+            pass
+
+    def _restart_arena_steps(self, log_path: str, account, cancel) -> tuple[bool, str]:
+        import bot_logger
+        from vision.window_locator import mtga_window_process_id
+        cancelled = (False, "The restart was cancelled.")
+        running = arena_process.mtga_processes()
+        exe_path = next((path for _pid, path in running if path), "")
+        plan = arena_process.launch_plan(exe_path)
+        if plan is None:
+            return False, "Could not find how to start Arena (no launcher or game found)."
+        bot_logger.log_info(f"ARENA_RESTART: will start Arena with {plan[0]} {plan[1]}.")
+        log_before = arena_process.log_identity(log_path) if log_path else None
+        if cancel.is_set():
+            return cancelled
+        if not arena_process.close_arena(should_stop=cancel.is_set):
+            return cancelled if cancel.is_set() else (False, "Arena could not be closed.")
+        if cancel.is_set():
+            return cancelled
+        arena_process.start_arena(plan)
+        bot_logger.log_info("ARENA_RESTART: Arena started; waiting for it to load.")
+        state, message = arena_process.wait_for_client(
+            log_path, log_before,
+            window_up=lambda: mtga_window_process_id() is not None,
+            should_stop=cancel.is_set,
+        )
+        if state is None:
+            return False, message
+        bot_logger.log_info(f"ARENA_RESTART: {message}")
+        if arena_elevation.arena_is_elevated_above_us():
+            # After installing an update the launcher opens Arena as
+            # administrator, where the bot's input is silently discarded.
+            helper = arena_elevation.run_helper if arena_elevation.helper_installed() else None
+            state, message = arena_elevation.lower_arena(
+                log_path, should_stop=cancel.is_set, helper=helper)
+            if cancel.is_set():
+                return cancelled
+            if state is None and message == arena_elevation.NEEDS_HELPER \
+                    and not arena_elevation.account_can_elevate():
+                return False, (
+                    "Arena was updated and came back as administrator, and this Windows "
+                    "account is not an administrator, so the bot cannot close it. Close "
+                    "and reopen Arena, then press Start."
+                )
+            if state is None and message == arena_elevation.NEEDS_HELPER:
+                return False, (
+                    "Arena was updated and came back as administrator, and Windows did not "
+                    "let the bot close it. Close and reopen Arena, then press Start; press "
+                    "Start with Arena still elevated to install the helper task that fixes "
+                    "this unattended."
+                )
+            if state is None:
+                return False, f"Arena came back as administrator and reopening it failed: {message}"
+            bot_logger.log_info(f"ARENA_RESTART: reopened at the normal level; {message}")
+        # Home's own notifications and animations settle first; the bot's
+        # popup recovery handles anything still left once it is running.
+        if cancel.wait(self._ARENA_RESTART_SETTLE_SEC):
+            return cancelled
+        if account is None:
+            if state == "login":
+                return False, (
+                    "Arena came back on the login screen, and the account that was "
+                    "signed in is not one of the bot's accounts."
+                )
+            return True, "Arena is back at Home."
+        login = Controller(
+            log_path=log_path,
+            screen_bounds=self.config_manager.get_screen_bounds(),
+            click_targets=self.config_manager.get_click_targets(),
+            input_backend=self.config_manager.get_input_backend(),
+            account_switch_enabled=False,
+        )
+        self._arena_restart_login = login
+        if cancel.is_set():
+            return cancelled
+        # The Controller constructor resets status.json; say again that this
+        # is a restart in progress, not a stopped bot.
+        try:
+            runtime_status.set_mode("arena_restart", bot_state="arena_restart")
+            runtime_status.set_intentional_wait(600, "arena_restart_sign_in")
+        except Exception:
+            pass
+        ok, login_message = login.sign_in_for_manual_play(
+            account, on_status=lambda text: bot_logger.log_info(f"ARENA_RESTART: {text}")
+        )
+        if cancel.is_set():
+            return cancelled
+        if not ok:
+            return False, f"Signing back in failed: {login_message}"
+        return True, f"Arena is back and signed in ({login_message})"
+
+    def _resume_after_arena_restart(self) -> None:
+        if self.bot_running:
+            return
+        deadline = self._arena_restart_play_deadline
+        if deadline is not None and time.monotonic() >= deadline:
+            # The play-time limit ran out during the restart: finish the way
+            # an expired limit always does, instead of starting a new window.
+            self._arena_restart_play_deadline = None
+            try:
+                runtime_status.clear_intentional_wait()
+                runtime_status.set_mode("stopped", bot_state="play_time_limit")
+            except Exception:
+                pass
+            self._announce_round_complete(time_limit=True)
+            return
+        # If Start's own setup check refuses, the bot is honestly stopped (and
+        # the scheduler's stopped guard can act); a successful Start resets
+        # status.json itself.
+        try:
+            runtime_status.clear_intentional_wait()
+            runtime_status.set_mode("stopped", bot_state="arena_restarted")
+        except Exception:
+            pass
+        self._resuming_after_arena_restart = True
+        self._start_bot()
 
     def _run_arena_setup_check_async(
         self, *, show_success: bool, attempts: int = 1, retry_delay: float = 1.0, on_done=None
@@ -5092,6 +5457,9 @@ class MTGBotUI(tk.Tk):
             controller.set_stop_bot_callback(
                 lambda reason=None: self.after(
                     0, lambda: self._finish_controller_run(controller, token, reason)))
+            if hasattr(controller, "set_arena_restart_callback") and arena_process.supported():
+                controller.set_arena_restart_callback(
+                    lambda reason=None: self._accept_arena_restart(controller, token, reason))
             # Follow the controller's startup phases from here on. game.start()
             # below already reads the quests (clicking Home) and checks the
             # reroll, which takes ~40 s; polling only after it returned left the
@@ -5300,6 +5668,9 @@ class MTGBotUI(tk.Tk):
             pass
 
     def _stop_bot(self):
+        if getattr(self, "_arena_restart_cancel", None) is not None and self._cancel_arena_restart():
+            self._set_running_state(False)
+            return
         self.bot_running = False
         self._play_run_token = None
         job = self.__dict__.get("_play_limit_job")
@@ -7058,6 +7429,9 @@ class AccountManagerWindow(tk.Toplevel):
             return
         if getattr(self.master, "bot_running", False):
             self._set_footer_text("Stop the bot before logging in by hand.")
+            return
+        if getattr(self.master, "_arena_restart_cancel", None) is not None:
+            self._set_footer_text("The bot is restarting Arena; press Stop first to log in by hand.")
             return
         label = self._account_label(account)
         self._login_running = True

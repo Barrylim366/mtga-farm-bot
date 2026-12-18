@@ -99,6 +99,301 @@ class DataLogTest(unittest.TestCase):
             data_log.analytics_dir = original
 
 
+class _FakeState:
+    """Just the GameState accessors data_log reads, over plain dicts."""
+
+    def __init__(self, objects, zones, players=None, turn=None, actions=None, extra_zones=None):
+        self.objects, self.zones = objects, zones
+        self.players, self.turn = players or [], turn
+        self.actions = actions or []
+        # Zones only reachable through the full state (per-seat ones), as in Arena.
+        self.extra_zones = extra_zones or []
+
+    def get_full_state(self):
+        return {"gameStateId": 101, "zones": list(self.zones.values()) + self.extra_zones}
+
+    def get_actions(self):
+        return self.actions
+
+    def get_game_objects(self):
+        return self.objects
+
+    def get_zone(self, zone_type, seat=None):
+        return self.zones.get(zone_type)
+
+    def get_players(self):
+        return self.players
+
+    def get_turn_info(self):
+        return self.turn
+
+
+TEMPLE = 94126  # in the local card database: "Temple of Enlightenment"
+
+
+def _concede_state(turn=None):
+    objects = [
+        {"instanceId": 280, "grpId": 175808, "type": "GameObjectType_Ability", "zoneId": 27,
+         "ownerSeatId": 2, "controllerSeatId": 2, "objectSourceGrpId": TEMPLE, "parentId": 279},
+        {"instanceId": 300, "grpId": 999998, "type": "GameObjectType_Token", "zoneId": 28,
+         "ownerSeatId": 1, "controllerSeatId": 1, "subtypes": ["SubType_Cat"],
+         "cardTypes": ["CardType_Creature"], "power": {"value": 1}, "toughness": {"value": 1},
+         "objectSourceGrpId": TEMPLE, "name": 414359},
+        {"instanceId": 301, "grpId": TEMPLE, "type": "GameObjectType_Card", "zoneId": 28,
+         "ownerSeatId": 1, "controllerSeatId": 1},
+    ]
+    zones = {
+        data_log.ZONE_STACK: {"zoneId": 27, "type": "ZoneType_Stack", "objectInstanceIds": [280]},
+        data_log.ZONE_BATTLEFIELD: {"zoneId": 28, "type": "ZoneType_Battlefield",
+                                    "objectInstanceIds": [300, 301]},
+    }
+    players = [{"systemSeatNumber": 1, "lifeTotal": 14}, {"systemSeatNumber": 2, "lifeTotal": 9}]
+    if turn is None:
+        turn = {"turnNumber": 7, "phase": "Phase_Combat", "step": "Step_FirstStrikeDamage",
+                "activePlayer": 1, "priorityPlayer": 1, "decisionPlayer": 1}
+    return _FakeState(objects, zones, players, turn)
+
+
+class RicherConcedeRecordTest(unittest.TestCase):
+    """Schema 2: abilities and tokens named, plus prompt, turn, life and request."""
+
+    def setUp(self):
+        _write_config(True)
+        try:
+            os.unlink(data_log.safety_path())
+        except FileNotFoundError:
+            pass
+
+    def tearDown(self):
+        _write_config(False)
+
+    def _record(self, **kwargs):
+        self.assertTrue(data_log.record_safety_concede(reason="stall", my_seat=1, **kwargs))
+        return json.loads(data_log.safety_path().read_text(encoding="utf-8").splitlines()[-1])
+
+    def test_an_ability_on_the_stack_is_named_after_its_source_card(self):
+        record = self._record(state=_concede_state())
+        [ability] = record["opponent_stack"]
+        self.assertEqual(ability["kind"], "ability")
+        self.assertEqual(ability["grp_id"], 175808)
+        self.assertEqual(ability["source_grp_id"], TEMPLE)
+        self.assertEqual(ability["name"], "Temple of Enlightenment (ability)")
+        self.assertEqual(ability["instance_id"], 280)
+
+    def test_a_token_is_named_from_its_subtypes_and_stats(self):
+        record = self._record(state=_concede_state())
+        names = [c["name"] for c in record["battlefield"]]
+        self.assertIn("Cat token 1/1 (from Temple of Enlightenment)", names)
+        self.assertIn("Temple of Enlightenment", names)
+        plain = next(c for c in record["battlefield"] if c["instance_id"] == 301)
+        self.assertNotIn("kind", plain)
+
+    def test_turn_and_life_are_recorded(self):
+        record = self._record(state=_concede_state())
+        self.assertEqual(record["schema"], 3)
+        self.assertEqual(record["turn"]["turn_number"], 7)
+        self.assertEqual(record["turn"]["step"], "Step_FirstStrikeDamage")
+        self.assertEqual(record["turn"]["decision_player"], 1)
+        self.assertEqual(record["life"], {"me": 14, "opponent": 9})
+
+    def test_the_turn_number_falls_back_to_the_players(self):
+        state = _concede_state(turn={"phase": "Phase_Main1", "activePlayer": 2})
+        state.players[0]["turnNumber"] = 4
+        state.players[1]["turnNumber"] = 5
+        self.assertEqual(self._record(state=state)["turn"]["turn_number"], 5)
+
+    def test_the_stalled_prompt_is_recorded(self):
+        record = self._record(state=_concede_state(), watchdog={
+            "decision": "select_n", "evidence": "local SelectNReq",
+            "reason": "new local decision: local SelectNReq", "age_sec": 30.0328})
+        self.assertEqual(record["prompt"]["decision"], "select_n")
+        self.assertEqual(record["prompt"]["evidence"], "local SelectNReq")
+        self.assertEqual(record["prompt"]["age_sec"], 30.0)
+
+    def test_the_pending_request_is_kept_with_its_objects_named(self):
+        request = {"type": "GREMessageType_SelectTargetsReq", "systemSeatIds": [1],
+                   "msgId": 140, "gameStateId": 100, "prompt": {"promptId": 10},
+                   "selectTargetsReq": {"sourceId": 301, "targets": [{"targetIdx": 1, "targets": [
+                       {"targetInstanceId": 300, "legalAction": "SelectAction_Select",
+                        "highlight": "HighlightType_Tepid"}]}]}}
+        record = self._record(state=_concede_state(), pending_request=request)
+        req = record["pending_request"]
+        self.assertEqual(req["type"], "SelectTargetsReq")
+        self.assertEqual((req["msg_id"], req["game_state_id"], req["prompt_id"]), (140, 100, 10))
+        target = req["body"]["targets"][0]["targets"][0]
+        self.assertEqual(target["targetInstanceId"], 300)
+        self.assertNotIn("highlight", target)
+        self.assertEqual(req["objects"]["300"]["name"], "Cat token 1/1 (from Temple of Enlightenment)")
+        self.assertEqual(req["objects"]["301"]["name"], "Temple of Enlightenment")
+
+    def test_a_prompt_request_keeps_its_parameters(self):
+        # Shape copied from a live Player.log: PromptReq has no promptReq body.
+        request = {"type": "GREMessageType_PromptReq", "systemSeatIds": [1, 2],
+                   "msgId": 11, "gameStateId": 3,
+                   "prompt": {"promptId": 37, "parameters": [
+                       {"parameterName": "PlayerId", "type": "ParameterType_Reference",
+                        "reference": {"type": "ReferenceType_PlayerSeatId", "id": 2}}]}}
+        req = self._record(state=_concede_state(), pending_request=request)["pending_request"]
+        self.assertEqual(req["prompt_id"], 37)
+        self.assertEqual(req["body"]["parameters"][0]["reference"]["id"], 2)
+
+    def test_a_priority_request_lists_the_castable_cards_by_name(self):
+        actions = [{"actionType": "ActionType_Cast", "grpId": TEMPLE, "instanceId": 301,
+                    "manaCost": [{"color": ["ManaColor_White"], "count": 1}]}] * 50
+        request = {"type": "GREMessageType_ActionsAvailableReq", "msgId": 5,
+                   "actionsAvailableReq": {"actions": actions}}
+        req = self._record(state=_concede_state(), pending_request=request)["pending_request"]
+        self.assertEqual(len(req["body"]["actions"]), data_log._REQ_MAX_ITEMS)
+        first = req["body"]["actions"][0]
+        self.assertEqual((first["action"], first["name"]), ("Cast", "Temple of Enlightenment"))
+        self.assertNotIn("manaCost", first)
+
+    def test_an_oversized_request_is_cut_to_an_outline(self):
+        huge = {"type": "GREMessageType_SelectNReq",
+                "selectNReq": {"options": [{"text": "x" * 199} for _ in range(30)],
+                               "more": [{"text": "y" * 199} for _ in range(30)]}}
+        req = self._record(pending_request=huge)["pending_request"]
+        self.assertEqual(req["body"], {"truncated": True, "keys": ["more", "options"]})
+
+    def test_old_callers_without_the_new_fields_still_write(self):
+        record = self._record()
+        for field in ("prompt", "turn", "life", "pending_request", "game_state_id"):
+            self.assertIsNone(record[field], field)
+        self.assertEqual((record["zones"], record["zone_counts"], record["castable"]), ({}, {}, []))
+
+
+def _zones_state():
+    """Seat 1 is us. A flashback card in our graveyard, an adventure card in exile,
+    a revealed top card, a hidden library card, a spell mid-cast, and the opponent's
+    graveyard."""
+    def card(iid, grp, zone, owner=1, **extra):
+        return {"instanceId": iid, "grpId": grp, "type": "GameObjectType_Card", "zoneId": zone,
+                "visibility": "Visibility_Public", "ownerSeatId": owner, "controllerSeatId": owner,
+                **extra}
+
+    objects = [
+        card(401, TEMPLE, 33),                        # our graveyard, castable
+        card(402, TEMPLE, 33),                        # our graveyard, not castable
+        card(410, TEMPLE, 29),                        # exile, castable
+        {**card(420, TEMPLE, 32), "type": "GameObjectType_RevealedCard"},  # top of library
+        {**card(421, TEMPLE, 32), "visibility": "Visibility_Hidden"},     # unseen library card
+        card(430, TEMPLE, 25),                        # pending (mid-cast)
+        card(440, TEMPLE, 37, owner=2),               # opponent graveyard
+        card(450, TEMPLE, 31),                        # our hand, castable
+        card(460, TEMPLE, 28),                        # our land: mana ability only
+        card(411, TEMPLE, 29, owner=2),               # the opponent's card in exile
+        card(461, TEMPLE, 28, owner=2),               # the opponent's permanent
+        {**card(462, TEMPLE, 28, owner=2), "controllerSeatId": 1},  # stolen: ours now
+    ]
+    extra = [
+        {"zoneId": 31, "type": "ZoneType_Hand", "ownerSeatId": 1, "objectInstanceIds": [450]},
+        {"zoneId": 35, "type": "ZoneType_Hand", "ownerSeatId": 2, "objectInstanceIds": [501, 502, 503]},
+        {"zoneId": 32, "type": "ZoneType_Library", "ownerSeatId": 1,
+         "objectInstanceIds": [420, 421, 422, 423]},
+        {"zoneId": 36, "type": "ZoneType_Library", "ownerSeatId": 2, "objectInstanceIds": [601, 602]},
+        {"zoneId": 33, "type": "ZoneType_Graveyard", "ownerSeatId": 1, "objectInstanceIds": [401, 402]},
+        {"zoneId": 37, "type": "ZoneType_Graveyard", "ownerSeatId": 2, "objectInstanceIds": [440]},
+        {"zoneId": 29, "type": "ZoneType_Exile", "objectInstanceIds": [410, 411, 412]},
+        {"zoneId": 25, "type": "ZoneType_Pending", "objectInstanceIds": [430]},
+        {"zoneId": 30, "type": "ZoneType_Limbo", "objectInstanceIds": [999]},
+        {"zoneId": 28, "type": "ZoneType_Battlefield", "objectInstanceIds": [460, 461, 462]},
+    ]
+    actions = [
+        {"seatId": 1, "action": {"actionType": "ActionType_Cast", "instanceId": 401, "grpId": TEMPLE}},
+        {"seatId": 1, "action": {"actionType": "ActionType_Cast", "instanceId": 410, "grpId": TEMPLE}},
+        {"seatId": 1, "action": {"actionType": "ActionType_Cast", "instanceId": 450, "grpId": TEMPLE}},
+        {"seatId": 1, "action": {"actionType": "ActionType_Activate_Mana", "instanceId": 460}},
+        {"seatId": 1, "action": {"actionType": "ActionType_Play", "instanceId": 470, "grpId": TEMPLE}},
+        {"seatId": 2, "action": {"actionType": "ActionType_Cast", "instanceId": 440}},
+    ]
+    players = [{"systemSeatNumber": 1, "lifeTotal": 20}, {"systemSeatNumber": 2, "lifeTotal": 20}]
+    return _FakeState(objects, {}, players, {"turnNumber": 3}, actions, extra)
+
+
+class ZoneBreakdownTest(unittest.TestCase):
+    """Schema 3: "outside the hand" split per zone, with Arena's castable flags."""
+
+    def setUp(self):
+        _write_config(True)
+        try:
+            os.unlink(data_log.safety_path())
+        except FileNotFoundError:
+            pass
+        self.assertTrue(data_log.record_safety_concede(reason="stall", my_seat=1,
+                                                       state=_zones_state()))
+        self.record = json.loads(data_log.safety_path().read_text(encoding="utf-8").splitlines()[-1])
+        self.zones = self.record["zones"]
+
+    def tearDown(self):
+        _write_config(False)
+
+    def test_graveyard_cards_say_which_can_be_cast(self):
+        graveyard = {c["instance_id"]: c for c in self.zones["graveyard"]}
+        self.assertEqual(graveyard[401]["can"], ["Cast"])
+        self.assertNotIn("can", graveyard[402])
+
+    def test_exile_cards_say_which_can_be_cast(self):
+        [card] = self.zones["exile"]
+        self.assertEqual((card["instance_id"], card["can"]), (410, ["Cast"]))
+
+    def test_only_visible_library_cards_are_listed_with_their_position(self):
+        [top] = self.zones["library_known"]
+        self.assertEqual((top["instance_id"], top["position"]), (420, 0))
+        self.assertEqual(top["name"], "Temple of Enlightenment")
+        self.assertTrue(self.record["top_revealed"])
+
+    def test_a_spell_mid_cast_is_in_pending_with_its_seat(self):
+        [pending] = self.zones["pending"]
+        self.assertEqual((pending["instance_id"], pending["seat"]), (430, 1))
+
+    def test_the_opponents_zones_are_prefixed(self):
+        self.assertEqual([c["instance_id"] for c in self.zones["opponent_graveyard"]], [440])
+        self.assertNotIn("can", self.zones["opponent_graveyard"][0])
+
+    def test_limbo_is_left_out(self):
+        self.assertFalse(any("limbo" in key for key in self.zones))
+
+    def test_shared_exile_is_split_by_owner(self):
+        # Arena's one exile zone holds both players' cards (no ownerSeatId).
+        self.assertEqual([c["instance_id"] for c in self.zones["exile"]], [410])
+        self.assertEqual([c["instance_id"] for c in self.zones["opponent_exile"]], [411])
+        counts = self.record["zone_counts"]
+        self.assertEqual((counts["exile"], counts["opponent_exile"]), (1, 1))
+        # 412 was never described (face down): counted, but for nobody.
+        self.assertEqual(counts["exile_unknown_owner"], 1)
+
+    def test_shared_battlefield_is_split_by_controller(self):
+        counts = self.record["zone_counts"]
+        # 462 belongs to the opponent but we control it.
+        self.assertEqual((counts["battlefield"], counts["opponent_battlefield"]), (2, 1))
+
+    def test_zone_counts_cover_both_players(self):
+        counts = self.record["zone_counts"]
+        self.assertEqual(counts["hand"], 1)
+        self.assertEqual(counts["opponent_hand"], 3)
+        self.assertEqual(counts["library"], 4)
+        self.assertEqual(counts["opponent_library"], 2)
+        self.assertEqual(counts["graveyard"], 2)
+
+    def test_castable_lists_our_options_from_every_zone_without_mana_abilities(self):
+        by_id = {c["instance_id"]: c for c in self.record["castable"]}
+        self.assertEqual(by_id[401]["zone"], "graveyard")
+        self.assertEqual(by_id[410]["zone"], "exile")
+        self.assertEqual(by_id[450]["zone"], "hand")
+        self.assertNotIn(460, by_id)      # mana ability only
+        self.assertNotIn(440, by_id)      # the opponent's action
+        # An action whose object Arena never sent is still named from its grpId.
+        self.assertEqual(by_id[470]["name"], "Temple of Enlightenment")
+        self.assertEqual(by_id[470]["can"], ["Play"])
+        self.assertIsNone(by_id[470]["zone"])
+
+    def test_the_game_state_id_is_recorded(self):
+        self.assertEqual(self.record["game_state_id"], 101)
+
+    def test_outside_hand_is_kept_for_old_reports(self):
+        self.assertIn("outside_hand", self.record)
+
+
 class ControllerTelemetryTest(unittest.TestCase):
     def setUp(self):
         handle = tempfile.NamedTemporaryFile(suffix=".log", delete=False)
@@ -142,6 +437,24 @@ class ControllerTelemetryTest(unittest.TestCase):
         self.assertIsNone(self.c.local_seat_id())
         self.assertFalse(self.c.pending_choice_prompt())
         self.assertFalse(self.c.safety_conceded_for("match-1"))
+
+    def test_the_stall_snapshot_is_read_only_and_safe_without_a_tracker(self):
+        self.c._Controller__decision_watchdog = None
+        self.assertEqual(self.c._Controller__stall_snapshot_for_data_log(), (None, None))
+        self.assertIsNone(self.c._Controller__decision_watchdog)
+
+    def test_the_stall_snapshot_carries_the_watchdog_and_last_request(self):
+        from decision_watchdog import DecisionWatchdog
+
+        tracker = DecisionWatchdog(clock=lambda: 100.0)
+        request = {"type": "GREMessageType_SelectNReq", "systemSeatIds": [1], "msgId": 3,
+                   "gameStateId": 9, "selectNReq": {"sourceId": 5}}
+        tracker.observe_requests({"greToClientEvent": {"greToClientMessages": [request]}},
+                                 "match-1", 1, {"turnNumber": 3})
+        self.c._Controller__decision_watchdog = tracker
+        watchdog, last = self.c._Controller__stall_snapshot_for_data_log()
+        self.assertEqual(watchdog["decision"], "select_n")
+        self.assertEqual(last["msgId"], 3)
 
     def test_a_conceded_match_is_recognised(self):
         self.c._Controller__conceded_match_id = "match-7"
