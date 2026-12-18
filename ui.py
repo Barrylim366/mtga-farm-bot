@@ -6154,8 +6154,16 @@ class AccountManagerWindow(tk.Toplevel):
         # The table is sized to the accounts that exist, not to the maximum of
         # ten: a three-account setup otherwise opens with half the window empty.
         rows = max(1, min(self._MAX_ROWS, len(self._load_accounts())))
+        # Card, footer line and a full-width skin button below it. With 8-10
+        # accounts this can be taller than the screen (the Refresh button and the
+        # taskbar then end up off-screen), so scale down until it fits.
+        usable_height = max(320, int(self.winfo_screenheight()) - 80)
+        needed = self._s(self._ROWS_TOP + rows * self._ROW_STEP + 156)
+        if needed > usable_height:
+            self._ui_scale = max(0.5, self._ui_scale * (usable_height / float(needed)))
+            self._col_widths = self._measure_columns()
+            width = self._s(self._MARGIN * 2) + sum(self._col_widths)
         self._rows_bottom = self._s(self._ROWS_TOP + rows * self._ROW_STEP)
-        # Card, footer line and a full-width skin button below it.
         height = self._rows_bottom + self._s(156)
         self._win_width = width
         parent.update_idletasks()
@@ -6407,7 +6415,7 @@ class AccountManagerWindow(tk.Toplevel):
             fill=c["title"], font=self._font(22, "bold"), anchor="nw",
         )
         self._canvas.create_text(
-            self._s(self._MARGIN), self._s(58),
+            self._s(self._MARGIN), self._s(68),
             text="Balances read from Player.log. Log In signs an account in with the bot stopped.",
             fill=c["text_muted"], font=self._font(12), anchor="nw",
         )
@@ -10215,7 +10223,9 @@ class SwitchAccountWindow(tk.Toplevel):
         try:
             accounts = self._collect_accounts_for_save()
         except ValueError as e:
-            messagebox.showerror("Save Accounts", str(e))
+            # parent=self: this window is topmost, so a parentless dialog can
+            # open behind it and the save looks like it silently did nothing.
+            messagebox.showerror("Save Accounts", str(e), parent=self)
             return
 
         # Saving rewrites each account under the name in its row, which for a
@@ -10234,7 +10244,7 @@ class SwitchAccountWindow(tk.Toplevel):
             self._config_manager.apply_account_renames(
                 {new: old for old, new in renames.items()}
             )
-            messagebox.showerror("Save Accounts", f"Failed to save accounts: {e}")
+            messagebox.showerror("Save Accounts", f"Failed to save accounts: {e}", parent=self)
             return
 
         saved_iter = iter(saved_accounts)
