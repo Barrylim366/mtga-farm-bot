@@ -47,7 +47,9 @@ DIRECT_CLOSE_GRACE_SEC = 5.0
 # Run by the elevated task. Fixed text: no parameters, nothing read from disk.
 # It notes the Arena processes running when it starts and only ever waits on
 # and ends those: the bot reopens Arena as soon as the old one is gone, and a
-# fresh name lookup at the end would have ended the new client too.
+# fresh name lookup at the end would have ended the new client too. Not a
+# guarantee: if the old Arena exits by itself before this first lookup runs,
+# the lookup can find the reopened client instead.
 CLOSE_ARENA_SCRIPT = (
     "$p = @(Get-Process -Name MTGA -ErrorAction SilentlyContinue);"
     "foreach ($x in $p) { [void]$x.CloseMainWindow() };"
@@ -95,7 +97,7 @@ def install_script(user: str) -> str:
         f"Register-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} -Action $action -Principal $principal"
         " -Settings $settings -Description 'Burning Lotus: closes MTG Arena when it was opened as"
         " administrator after an update, so the bot can reopen it at the normal level. No schedule;"
-        " started only by the bot.' -Force | Out-Null"
+        " the bot starts it when needed.' -Force | Out-Null"
     )
 
 
