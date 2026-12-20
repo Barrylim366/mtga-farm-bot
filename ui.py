@@ -2052,6 +2052,16 @@ class ConfigManager:
         return (self.get_data_logging_matches_enabled()
                 or self.get_data_logging_safety_enabled())
 
+    # Opt-in sharing of starter deck results with the website. Its own flag,
+    # off by default, with no fallback to the data logging flags above: local
+    # logging never sends anything, and sharing does not need local logging.
+    def get_stats_sharing_enabled(self) -> bool:
+        return self.config.get("stats_sharing_enabled") is True
+
+    def set_stats_sharing_enabled(self, enabled: bool) -> None:
+        self.config["stats_sharing_enabled"] = bool(enabled)
+        self._save_config()
+
     def set_forge_engine_enabled(self, enabled: bool) -> None:
         self.config["forge_engine_enabled"] = bool(enabled)
         self._save_config()
@@ -8132,13 +8142,15 @@ class DataLoggingWindow(_FireSubWindow):
     """
 
     _TITLE = "Data Logging"
-    _HEIGHT = 520
+    _HEIGHT = 690
 
     def _init_state(self) -> None:
         self._matches = tk.BooleanVar(
             value=bool(self._config_manager.get_data_logging_matches_enabled()))
         self._safety = tk.BooleanVar(
             value=bool(self._config_manager.get_data_logging_safety_enabled()))
+        self._sharing = tk.BooleanVar(
+            value=bool(self._config_manager.get_stats_sharing_enabled()))
         self._from = tk.StringVar(value="")
         self._to = tk.StringVar(value="")
         self._status = tk.StringVar(value="")
@@ -8176,6 +8188,22 @@ class DataLoggingWindow(_FireSubWindow):
         bottom = text(bottom + 8,
                       "Written to runtime/analytics/ as JSON lines, flushed immediately. "
                       "Nothing leaves this machine.", x=28, fill=c["text_muted"])
+        panel(top, bottom + 14)
+
+        # ---- opt-in: share starter deck results with the website ---------
+        top = bottom + 28
+        bottom = text(top + 12, "Sharing", font=("Segoe UI", 13, "bold"))
+        sharing_y = bottom + 10
+        self._create_toggle("dl_sharing", sharing_y, "Share starter deck winrates",
+                            self._sharing, self._toggle_sharing)
+        bottom = text(sharing_y + 28,
+                      "Sends wins and losses per starter deck (colour code only) to "
+                      "burninglotusbot.com for its winrate page, a few times a day, "
+                      "with an ID that changes daily. No account names, no cards, no "
+                      "historic matches.", x=54)
+        bottom = text(bottom + 8,
+                      "Independent of the recording above. Switch it off at any time; "
+                      "unsent results are then deleted.", x=28, fill=c["text_muted"])
         panel(top, bottom + 14)
 
         # ---- report: one export per dataset ------------------------------
@@ -8216,6 +8244,18 @@ class DataLoggingWindow(_FireSubWindow):
         self._safety.set(not self._safety.get())
         self._config_manager.set_data_logging_safety_enabled(self._safety.get())
         self._refresh_toggle("dl_safety")
+
+    def _toggle_sharing(self) -> None:
+        self._sharing.set(not self._sharing.get())
+        self._config_manager.set_stats_sharing_enabled(self._sharing.get())
+        self._refresh_toggle("dl_sharing")
+        if not self._sharing.get():
+            try:
+                from analytics import stats_share
+
+                stats_share.process_once()  # flag is off: deletes the outbox
+            except Exception:
+                pass
 
     def _export(self, dataset: str) -> None:
         from datetime import date as _date

@@ -186,6 +186,14 @@ class Game:
             click_recorder.start_session()
         except Exception as e:
             self._debug(f"Click recorder start failed: {e}")
+        try:
+            # Opt-in winrate sharing: seals and sends the batch the previous
+            # session left behind. No-op while sharing is switched off.
+            import analytics.stats_share as stats_share
+
+            stats_share.start_session()
+        except Exception:
+            pass
         runtime_status.set_mode("starting")
         self._refresh_card_data()
         # Eagerly load the curated Starter Deck Duel card DB (oracle text, types,
@@ -420,21 +428,33 @@ class Game:
             # Local, offline dataset (Settings -> Data Logging). Deliberately
             # inside the same guard as the marker above: recording must never
             # touch the restart path, and a disabled logger does no I/O.
+            # Opt-in winrate sharing (Settings -> Data Logging) reads the same
+            # values. It is its own flag: it neither needs nor follows the local
+            # log, and the local log alone never sends anything.
             try:
                 import analytics.data_log as data_log
+                import analytics.stats_share as stats_share
 
-                if data_log.is_enabled():
+                logging_on = data_log.is_enabled()
+                sharing_on = stats_share.is_enabled()
+                if logging_on or sharing_on:
                     match_id = key[3:] if key and key.startswith("id:") else None
                     controller = self.controller
                     if not match_id and hasattr(controller, "last_match_id"):
                         # The match end arrives after the client tore the match
                         # down; the controller still knows which one it was.
                         match_id = controller.last_match_id()
+                    match_mode = getattr(controller, "_game_mode", "")
+                    match_deck = (controller.current_deck_label()
+                                  if hasattr(controller, "current_deck_label") else "")
+                    if sharing_on:
+                        stats_share.record_match(match_id=match_id, mode=match_mode,
+                                                 deck=match_deck, result=result)
+                if logging_on:
                     data_log.record_match(
                         match_id=match_id,
-                        mode=getattr(controller, "_game_mode", ""),
-                        deck=(controller.current_deck_label()
-                              if hasattr(controller, "current_deck_label") else ""),
+                        mode=match_mode,
+                        deck=match_deck,
                         duration_sec=duration_sec,
                         result=result,
                         turns=self.last_logged_turn,

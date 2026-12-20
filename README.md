@@ -694,6 +694,7 @@ The advisor (`forge_advisor/`) is adapted from
 - **Discord & Telegram Notifications (`notifications.py`)**: Non-blocking background dispatcher delivering live alerts for match results (victory/defeat with duration), rolling win-rate summaries every 10 games, completed daily quests, and account switches. Configurable in **Settings → Enhancements**.
 - **Starter Deck Duel Matcher (`AI/Utilities/StarterDeckMatcher.py`)**: Parses active daily quest color requirements and selects the optimal two-color Starter Deck to maximize quest progress, with optional JSON configuration override.
 - **Local Data Logging & Reports (`analytics/`)**: Optional, offline recording of two datasets plus an interactive HTML report. Off by default; see [Local Data Logging & Reports](#local-data-logging--reports).
+- **Starter Winrate Sharing (`analytics/stats_share.py`)**: Separate opt-in that sends only wins and losses per starter deck, with a daily-changing ID, to the website's Analytics page. Off by default; see [Sharing Starter Deck Winrates](#sharing-starter-deck-winrates-opt-in).
 - **Stale Match-State Guard (`Controller/MTGAController/Controller.py`)**: A match state read from a `Player.log` that has not grown for five minutes is treated as unknown, so a phantom in-game state can no longer stall rotation, match timeouts and the round-complete check, and cached Arena geometry older than fifteen minutes is never reused.
 
 ### Local Data Logging & Reports
@@ -738,6 +739,32 @@ rate, average game length and safety-concede rate), a **game length** breakdown
 win rate and average length for each), and a sortable concede table with expandable
 card lists. Every section filters live by date range, mode and deck. Reports
 are written to `runtime/analytics/reports/` and opened automatically.
+
+### Sharing Starter Deck Winrates (opt-in)
+
+The same window has a third, separate switch: **Settings → Data Logging → Share
+starter deck winrates**, off by default. When it is on, the bot contributes its
+Starter Deck Duel results to the winrate table on the website's Analytics page
+(`analytics/stats_share.py`).
+
+- **What is sent:** wins and losses per starter deck colour code (only the ten
+  codes `WU WG UB UG WR BG RG BR WB UR`), the UTC date, a random batch id and a
+  **daily ID**: SHA-256 of a random secret that never leaves this machine
+  (`runtime/analytics/stats_share_secret`) plus the UTC date, so it changes every
+  day. No account names, no cards, no concede data, no historic matches. A match
+  with an unknown or empty deck label, or result `unknown`, is not counted, and a
+  match id is never counted twice.
+- **Independent flag:** `stats_sharing_enabled` in `calibration_config.json`. It
+  does not follow the local logging switches and never falls back to the old
+  `data_logging_enabled` flag; local logging alone never sends anything.
+- **Batched:** results are summed per session into one report (sealed at the next
+  bot start, after two hours, or at midnight UTC) and kept in
+  `runtime/analytics/stats_outbox.json` until sent, so a crash loses nothing.
+- **Never in the way:** sending runs on its own background thread with a 10 s
+  timeout. Network errors retry with backoff (same batch id, so nothing is
+  counted twice); a `429` or `5xx` stops sending until the next UTC day; a batch
+  older than yesterday is dropped.
+- **Switching it off** deletes the unsent outbox immediately.
 
 ## Architecture
 
