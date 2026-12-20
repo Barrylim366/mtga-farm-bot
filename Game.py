@@ -192,6 +192,10 @@ class Game:
             import analytics.stats_share as stats_share
 
             stats_share.start_session()
+
+            import analytics.session_upload as session_upload
+
+            session_upload.start_session()
         except Exception:
             pass
         runtime_status.set_mode("starting")

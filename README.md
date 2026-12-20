@@ -694,7 +694,7 @@ The advisor (`forge_advisor/`) is adapted from
 - **Discord & Telegram Notifications (`notifications.py`)**: Non-blocking background dispatcher delivering live alerts for match results (victory/defeat with duration), rolling win-rate summaries every 10 games, completed daily quests, and account switches. Configurable in **Settings → Enhancements**.
 - **Starter Deck Duel Matcher (`AI/Utilities/StarterDeckMatcher.py`)**: Parses active daily quest color requirements and selects the optimal two-color Starter Deck to maximize quest progress, with optional JSON configuration override.
 - **Local Data Logging & Reports (`analytics/`)**: Optional, offline recording of two datasets plus an interactive HTML report. Off by default; see [Local Data Logging & Reports](#local-data-logging--reports).
-- **Starter Winrate Sharing (`analytics/stats_share.py`)**: Separate opt-in that sends only wins and losses per starter deck, with a daily-changing ID, to the website's Analytics page. Off by default; see [Sharing Starter Deck Winrates](#sharing-starter-deck-winrates-opt-in).
+- **Statistics Sharing (`analytics/stats_share.py`, `analytics/session_upload.py`)**: One opt-in that sends wins and losses per starter deck (daily-changing ID) to the website's public Analytics page, and one full session report per bot session (fixed random install ID) to the password-protected admin analytics. Off by default; see [Sharing Statistics](#sharing-statistics-opt-in).
 - **Stale Match-State Guard (`Controller/MTGAController/Controller.py`)**: A match state read from a `Player.log` that has not grown for five minutes is treated as unknown, so a phantom in-game state can no longer stall rotation, match timeouts and the round-complete check, and cached Arena geometry older than fifteen minutes is never reused.
 
 ### Local Data Logging & Reports
@@ -740,12 +740,15 @@ win rate and average length for each), and a sortable concede table with expanda
 card lists. Every section filters live by date range, mode and deck. Reports
 are written to `runtime/analytics/reports/` and opened automatically.
 
-### Sharing Starter Deck Winrates (opt-in)
+### Sharing Statistics (opt-in)
 
-The same window has a third, separate switch: **Settings → Data Logging → Share
-starter deck winrates**, off by default. When it is on, the bot contributes its
-Starter Deck Duel results to the winrate table on the website's Analytics page
-(`analytics/stats_share.py`).
+The same window has a third switch: **Settings → Data Logging → Share my
+statistics**, off by default. It covers two uploads.
+
+#### Starter deck winrates
+
+The bot contributes its Starter Deck Duel results to the winrate table on the
+website's public Analytics page (`analytics/stats_share.py`).
 
 - **What is sent:** wins and losses per starter deck colour code (only the ten
   codes `WU WG UB UG WR BG RG BR WB UR`), the UTC date, a random batch id and a
@@ -756,9 +759,9 @@ Starter Deck Duel results to the winrate table on the website's Analytics page
   match id is never counted twice.
   When the bot did not pick the deck itself, it takes the deck Arena has set
   for the Starter Deck Duel event from `Player.log`.
-- **Independent flag:** `stats_sharing_enabled` in `calibration_config.json`. It
-  does not follow the local logging switches and never falls back to the old
-  `data_logging_enabled` flag; local logging alone never sends anything.
+- **Its own flag:** `stats_sharing_enabled` in `calibration_config.json`. It
+  never falls back to the old `data_logging_enabled` flag; local logging alone
+  never sends anything.
 - **Batched:** results are summed per session into one report (sealed at the next
   bot start, after two hours, or at midnight UTC) and kept in
   `runtime/analytics/stats_outbox.json` until sent, so a crash loses nothing.
@@ -767,6 +770,30 @@ Starter Deck Duel results to the winrate table on the website's Analytics page
   counted twice); a `429` or `5xx` stops sending until the next UTC day; a batch
   older than yesterday is dropped.
 - **Switching it off** deletes the unsent outbox immediately.
+
+#### Session reports
+
+The bot also sends one report per bot session to the website's admin analytics
+(`analytics/session_upload.py`), where the developers can open each session as
+the same report as the local **Both** export, or an overview of all users
+without the per-match and per-concede rows.
+
+- **What is sent:** the session's records from both local datasets (matches and
+  safety concedes) plus the report summary, a random session id, the session's
+  start and end, the bot version and an **install ID**: SHA-256 of the same local
+  secret, cut to 32 hex. The install ID stays the same, so sessions group per
+  install, but it is not an account name. Arena match ids are replaced by a hash
+  with the secret, so matches and concedes still join. No account names, screen
+  names, file paths or log lines.
+- **Records locally while on:** both datasets are written to
+  `runtime/analytics/` while sharing is on, even with local logging switched off.
+- **When:** the previous session is queued at every bot start
+  (`runtime/analytics/session_outbox.json`), and a running session is re-sent
+  every two hours; the server replaces the stored copy. Network errors retry with
+  backoff; a `429` or `5xx` pauses until the next UTC day; a queued session older
+  than seven days is dropped. A session too large for the server's 1 MB limit
+  drops its oldest concede snapshots first.
+- **Switching it off** deletes the queued session reports immediately.
 
 ## Architecture
 

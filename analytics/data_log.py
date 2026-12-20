@@ -157,8 +157,19 @@ def is_enabled(dataset: str | None = None) -> bool:
     """
     flags = _flags()
     if dataset is None:
-        return any(flags.values())
-    return bool(flags.get(str(dataset), False))
+        on = any(flags.values())
+    else:
+        on = bool(flags.get(str(dataset), False))
+    if on:
+        return True
+    # Sharing statistics uploads the session's records (analytics/session_upload.py),
+    # so it records both datasets locally even with local logging off.
+    try:
+        from analytics import stats_share
+
+        return dataset in (None, *DATASETS) and stats_share.is_enabled()
+    except Exception:
+        return False
 
 
 def _note_error(exc: Exception) -> None:

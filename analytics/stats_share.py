@@ -17,6 +17,9 @@ One small JSON report per batch::
 
 No account names, no cards, no concede data, no historic matches.
 
+The same switch also uploads full session reports, which do carry cards and
+concede data; that is a separate payload, see :mod:`analytics.session_upload`.
+
 Why it is built this way
 ------------------------
 * **Its own opt-in.** ``stats_sharing_enabled`` in ``calibration_config.json``,

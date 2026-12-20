@@ -8187,23 +8187,27 @@ class DataLoggingWindow(_FireSubWindow):
                       "both battlefields and both stacks at that moment.", x=54)
         bottom = text(bottom + 8,
                       "Written to runtime/analytics/ as JSON lines, flushed immediately. "
-                      "Nothing leaves this machine.", x=28, fill=c["text_muted"])
+                      "Nothing leaves this machine unless Sharing below is on.",
+                      x=28, fill=c["text_muted"])
         panel(top, bottom + 14)
 
         # ---- opt-in: share starter deck results with the website ---------
         top = bottom + 28
         bottom = text(top + 12, "Sharing", font=("Segoe UI", 13, "bold"))
         sharing_y = bottom + 10
-        self._create_toggle("dl_sharing", sharing_y, "Share starter deck winrates",
+        self._create_toggle("dl_sharing", sharing_y, "Share my statistics",
                             self._sharing, self._toggle_sharing)
         bottom = text(sharing_y + 28,
-                      "Sends wins and losses per starter deck (colour code only) to "
-                      "burninglotusbot.com for its winrate page, a few times a day, "
-                      "with an ID that changes daily. No account names, no cards, no "
-                      "historic matches.", x=54)
+                      "Sends wins and losses per starter deck to burninglotusbot.com "
+                      "for its public winrate page (with an ID that changes daily), and "
+                      "one report per bot session to the developers: the same match and "
+                      "concede records as the \"Both\" report, including deck names, "
+                      "opponent cards and the board at each safety concede.", x=54)
         bottom = text(bottom + 8,
-                      "Independent of the recording above. Switch it off at any time; "
-                      "unsent results are then deleted.", x=28, fill=c["text_muted"])
+                      "Sessions carry a fixed random install ID. No account names, no "
+                      "Arena match IDs, no file paths. Records both datasets locally "
+                      "while on. Switch it off at any time; unsent data is then deleted.",
+                      x=28, fill=c["text_muted"])
         panel(top, bottom + 14)
 
         # ---- report: one export per dataset ------------------------------
@@ -8249,11 +8253,19 @@ class DataLoggingWindow(_FireSubWindow):
         self._sharing.set(not self._sharing.get())
         self._config_manager.set_stats_sharing_enabled(self._sharing.get())
         self._refresh_toggle("dl_sharing")
+        if self._sharing.get():
+            try:
+                from analytics import session_upload
+
+                session_upload.ensure_started()  # opens a session from now on
+            except Exception:
+                pass
         if not self._sharing.get():
             try:
-                from analytics import stats_share
+                from analytics import session_upload, stats_share
 
                 stats_share.process_once()  # flag is off: deletes the outbox
+                session_upload.process_once()  # and the queued session reports
             except Exception:
                 pass
 
