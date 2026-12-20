@@ -754,6 +754,8 @@ Starter Deck Duel results to the winrate table on the website's Analytics page
   day. No account names, no cards, no concede data, no historic matches. A match
   with an unknown or empty deck label, or result `unknown`, is not counted, and a
   match id is never counted twice.
+  When the bot did not pick the deck itself, it takes the deck Arena has set
+  for the Starter Deck Duel event from `Player.log`.
 - **Independent flag:** `stats_sharing_enabled` in `calibration_config.json`. It
   does not follow the local logging switches and never falls back to the old
   `data_logging_enabled` flag; local logging alone never sends anything.

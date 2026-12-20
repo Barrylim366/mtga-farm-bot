@@ -111,6 +111,77 @@ class ControllerTelemetryTest(unittest.TestCase):
         self.c._starter_selected_deck = ("mycoides", "WB")
         self.assertEqual(self.c.current_deck_label(), "WB")
 
+    def _write_courses(self, *codes):
+        # One EventGetCoursesV2 answer per code, shaped like a live Player.log.
+        with open(self.c._log_path, "a", encoding="utf-8") as f:
+            for code in codes:
+                f.write("<== EventGetCoursesV2(abc)\n")
+                f.write(json.dumps({"Courses": [
+                    {"CourseId": "1", "InternalEventName": "SparkyStarterDeckDuel",
+                     "CourseDeckSummary": {"Name": "?=?Loc/Decks/Precon/Precon_EPPFDN_RG"}},
+                    {"CourseId": "2", "InternalEventName": "DualColorPrecons",
+                     "CourseDeckSummary": {"Name": f"?=?Loc/Decks/Precon/Precon_EPPFDN_{code}"}},
+                ]}, separators=(",", ":")) + "\n")
+
+    def test_a_starter_match_without_a_bot_pick_reads_the_event_course(self):
+        # 2026-12-20: Arena kept the event's deck, the bot never picked one, and
+        # 8 of 9 matches went unlabelled (and unshared).
+        self.c._game_mode = "starter"
+        self.c._starter_selected_deck = None
+        self.c._preferred_historic_deck = "[HIS] UG Merfolk"
+        self._write_courses("UG", "WG")
+        self.assertEqual(self.c.current_deck_label(), "WG")
+
+    def test_the_course_colour_pair_is_mapped_by_colours(self):
+        self.c._game_mode = "starter"
+        self.c._starter_selected_deck = None
+        self._write_courses("RB")
+        self.assertEqual(self.c.current_deck_label(), "BR")
+        self._write_courses("UW")
+        self.assertEqual(self.c.current_deck_label(), "WU")
+
+    def test_a_starter_match_with_no_course_has_no_label(self):
+        self.c._game_mode = "starter"
+        self.c._starter_selected_deck = None
+        self.c._preferred_historic_deck = "[HIS] UG Merfolk"
+        self.assertEqual(self.c.current_deck_label(), "")
+
+    def test_a_course_from_before_the_account_switch_is_ignored(self):
+        self.c._game_mode = "starter"
+        self.c._starter_selected_deck = None
+        self._write_courses("WB")
+        self.c._quests_valid_from_offset = os.path.getsize(self.c._log_path)
+        self.assertEqual(self.c.current_deck_label(), "")
+        self._write_courses("UR")
+        self.assertEqual(self.c.current_deck_label(), "UR")
+
+    def test_the_course_is_found_behind_megabytes_of_match_traffic(self):
+        self.c._game_mode = "starter"
+        self.c._starter_selected_deck = None
+        self._write_courses("WR")
+        with open(self.c._log_path, "a", encoding="utf-8") as f:
+            line = '{ "greToClientEvent": ' + "x" * 1000 + " }\n"
+            f.write(line * 5000)  # ~5 MB after the course line
+        self.assertEqual(self.c.current_deck_label(), "WR")
+
+    def test_a_course_without_a_deck_does_not_read_the_next_line(self):
+        self.c._game_mode = "starter"
+        self.c._starter_selected_deck = None
+        with open(self.c._log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"Courses": [
+                {"CourseId": "2", "InternalEventName": "DualColorPrecons",
+                 "CourseDeckSummary": None},
+            ]}, separators=(",", ":")) + "\n")
+            f.write('{"PreconDecks":[{"Name":"?=?Loc/Decks/Precon/Precon_EPPFDN_UB"}]}\n')
+        self.assertEqual(self.c.current_deck_label(), "")
+
+    def test_another_accounts_remembered_deck_is_not_used(self):
+        self.c._game_mode = "starter"
+        self.c._current_account_screen_name = "teubat"
+        self.c._starter_selected_deck = ("mycoides", "WB")
+        self._write_courses("RG")
+        self.assertEqual(self.c.current_deck_label(), "RG")
+
     def test_the_historic_deck_label_falls_back_to_the_preference(self):
         self.c._game_mode = "historic"
         self.c._starter_selected_deck = None
