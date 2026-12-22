@@ -8251,23 +8251,35 @@ class DataLoggingWindow(_FireSubWindow):
 
     def _toggle_sharing(self) -> None:
         self._sharing.set(not self._sharing.get())
-        self._config_manager.set_stats_sharing_enabled(self._sharing.get())
+        turned_on = self._sharing.get()
+        if turned_on:
+            # Still off here: removes anything an earlier switch-off could not
+            # delete, so it is never sent after sharing is back on.
+            self._discard_unsent_statistics()
+        self._config_manager.set_stats_sharing_enabled(turned_on)
         self._refresh_toggle("dl_sharing")
-        if self._sharing.get():
+        if turned_on:
             try:
                 from analytics import session_upload
 
-                session_upload.ensure_started()  # opens a session from now on
+                session_upload.open_session()  # from this moment on
             except Exception:
                 pass
-        if not self._sharing.get():
-            try:
-                from analytics import session_upload, stats_share
+        else:
+            self._discard_unsent_statistics()
 
-                stats_share.process_once()  # flag is off: deletes the outbox
-                session_upload.process_once()  # and the queued session reports
-            except Exception:
-                pass
+    @staticmethod
+    def _discard_unsent_statistics() -> None:
+        """Delete both outboxes; only call while the sharing flag is off."""
+        from analytics import session_upload, stats_share
+
+        for uploader in (stats_share, session_upload):
+            # Separately: one locked file must not keep the other one alive.
+            try:
+                uploader.process_once()  # flag is off: deletes the outbox
+            except Exception as exc:
+                stats_share._note(f"could not delete unsent data: {type(exc).__name__}: {exc}",
+                                  error=True)
 
     def _export(self, dataset: str) -> None:
         from datetime import date as _date

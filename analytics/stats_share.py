@@ -80,6 +80,8 @@ SEEN_LIMIT = 200
 Sender = Callable[[dict], int]
 
 _LOCK = threading.RLock()
+#: Guards reading or creating the secret; both upload threads use it.
+_SECRET_LOCK = threading.Lock()
 _FLAG_CACHE: dict[str, object] = {"path": None, "mtime": None, "value": False}
 _LAST_ERROR_AT = 0.0
 _THREAD: threading.Thread | None = None
@@ -189,17 +191,22 @@ def _next_utc_midnight(epoch: float) -> float:
 
 
 def _secret() -> str:
-    """A random secret, created once, that never leaves this machine."""
+    """A random secret, created once, that never leaves this machine.
+
+    Only a missing (or damaged) file creates a new one. Any other read error is
+    raised, so a briefly locked file never replaces the existing secret.
+    """
     path = _secret_path()
-    try:
-        value = path.read_text(encoding="utf-8").strip()
-        if len(value) >= 32:
-            return value
-    except OSError:
-        pass
-    value = secrets.token_hex(32)
-    path.write_text(value, encoding="utf-8")
-    return value
+    with _SECRET_LOCK:
+        try:
+            value = path.read_text(encoding="utf-8").strip()
+            if len(value) >= 32:
+                return value
+        except FileNotFoundError:
+            pass
+        value = secrets.token_hex(32)
+        path.write_text(value, encoding="utf-8")
+        return value
 
 
 def daily_id(day: str) -> str:
@@ -223,6 +230,8 @@ def _load() -> dict:
             raise ValueError("outbox is not an object")
     except FileNotFoundError:
         return _empty_outbox()
+    except OSError:
+        raise  # locked right now: an empty outbox would overwrite the queue
     except Exception:
         # A damaged outbox holds a few counters at most; start clean.
         return _empty_outbox()
@@ -311,6 +320,8 @@ def record_match(*, match_id: str | None, mode: str, deck: str, result: str) -> 
             return False
         now = _CLOCK()
         with _LOCK:
+            if not is_enabled():
+                return False  # switched off meanwhile: do not recreate the outbox
             box = _load()
             if match_id:
                 if match_id in box["seen"]:
@@ -364,6 +375,16 @@ def build_payload(batch: dict) -> dict:
     }
 
 
+def _still_wanted(batch_id: str) -> bool:
+    """Whether a captured batch may still be sent.
+
+    The sender works on copies. Switching sharing off deletes the outbox, so a
+    batch that is no longer in it must not be sent, even when sharing is back on.
+    """
+    with _LOCK:
+        return is_enabled() and any(b.get("batch") == batch_id for b in _load()["pending"])
+
+
 def process_once() -> None:
     """One pass of the sender: seal what is due, send what may be sent."""
     state = _flag_state()
@@ -376,6 +397,8 @@ def process_once() -> None:
     sender = _SENDER_OVERRIDE or _http_send
     now = _CLOCK()
     with _LOCK:
+        if not is_enabled():
+            return  # switched off since the check above
         box = _load()
         _seal_due(box, now)
         oldest_ok = _yesterday(now)
@@ -388,6 +411,8 @@ def process_once() -> None:
     for batch in due:
         try:
             payload = build_payload(batch)
+            if not _still_wanted(batch["batch"]):
+                continue
             status = sender(payload)
             error = None
         except Exception as exc:

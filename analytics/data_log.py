@@ -447,11 +447,17 @@ def record_safety_concede(
 # --------------------------------------------------------------------------
 # Reading (used by the report generator)
 # --------------------------------------------------------------------------
-def read_jsonl(path: Path) -> list[dict]:
-    """Every well-formed record in the file; bad lines are skipped, not fatal."""
+def read_jsonl(path: Path, *, strict: bool = False) -> list[dict]:
+    """Every well-formed record in the file; bad lines are skipped, not fatal.
+
+    A missing file is an empty dataset. Any other read error returns what was
+    read so far, or is raised when ``strict`` is set, for callers that must not
+    mistake a failed read for "nothing recorded".
+    """
     records = []
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        # errors="replace": one torn character costs at most its line.
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 line = line.strip()
                 if not line:
@@ -465,13 +471,15 @@ def read_jsonl(path: Path) -> list[dict]:
     except FileNotFoundError:
         return []
     except OSError as exc:
+        if strict:
+            raise
         _note_error(exc)
     return records
 
 
-def read_matches() -> list[dict]:
-    return read_jsonl(matches_path())
+def read_matches(*, strict: bool = False) -> list[dict]:
+    return read_jsonl(matches_path(), strict=strict)
 
 
-def read_safety_concedes() -> list[dict]:
-    return read_jsonl(safety_path())
+def read_safety_concedes(*, strict: bool = False) -> list[dict]:
+    return read_jsonl(safety_path(), strict=strict)

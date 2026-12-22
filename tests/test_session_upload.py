@@ -232,6 +232,176 @@ class SessionUploadTest(unittest.TestCase):
         keys = set(self.sender.payloads[0])
         self.assertEqual(keys, {"v", "install", "session", "started", "ended", "bot_version", "report"})
 
+    # -- failures and switching while a send is running --------------------
+    def queue_two_sessions(self):
+        self.config(stats_sharing_enabled=True)
+        session_upload.start_session()
+        for name in ("a", "b"):
+            self.matches.append(match(self.now + 10, match_id=name))
+            self.now += 100
+            session_upload.start_session()
+
+    def test_a_failed_record_read_keeps_the_session(self):
+        self.config(stats_sharing_enabled=True)
+        session_upload.start_session()
+        self.matches = [match(self.now + 10)]
+        self.now += 100
+        session_upload.start_session()
+        with mock.patch.object(session_upload, "_RECORDS_OVERRIDE", side_effect=PermissionError("locked")):
+            session_upload.process_once()
+        pending = self.outbox()["pending"]
+        self.assertEqual(len(pending), 1)
+        self.now = pending[0]["next_try"] + 1
+        session_upload.process_once()
+        self.assertEqual(len(self.sender.payloads), 1)
+        self.assertEqual(self.outbox()["pending"], [])
+
+    def test_the_uploader_reads_the_records_strictly(self):
+        with mock.patch.object(session_upload, "_RECORDS_OVERRIDE", None), \
+                mock.patch.object(data_log, "analytics_dir", lambda: self.dir):
+            self.assertEqual(session_upload._read_records(), ([], []))  # missing = empty
+            with mock.patch("builtins.open", side_effect=PermissionError("locked")):
+                self.assertEqual(data_log.read_matches(), [])
+                with self.assertRaises(PermissionError):
+                    session_upload._read_records()
+
+    def test_switching_off_during_a_send_stops_the_rest(self):
+        self.queue_two_sessions()
+        self.now += session_upload.LIVE_INTERVAL_SEC  # the live send is due too
+        self.matches.append(match(self.now - 5, match_id="live"))
+
+        def sender(payload):
+            self.sender(payload)
+            self.config(stats_sharing_enabled=False)
+            session_upload.process_once()
+            return 200
+
+        with mock.patch.object(session_upload, "_SENDER_OVERRIDE", sender):
+            session_upload.process_once()
+        self.assertEqual(len(self.sender.payloads), 1)
+        self.assertFalse(session_upload.outbox_path().exists())
+
+    def test_off_and_on_again_during_a_send_does_not_revive_old_sessions(self):
+        self.queue_two_sessions()
+
+        def sender(payload):
+            self.sender(payload)
+            self.config(stats_sharing_enabled=False)
+            session_upload.process_once()
+            self.config(stats_sharing_enabled=True)
+            session_upload.open_session()
+            return 200
+
+        with mock.patch.object(session_upload, "_SENDER_OVERRIDE", sender):
+            session_upload.process_once()
+        self.assertEqual(len(self.sender.payloads), 1)
+        self.assertEqual(self.outbox()["pending"], [])
+
+    def test_switching_off_during_a_live_send_leaves_no_outbox(self):
+        self.config(stats_sharing_enabled=True)
+        session_upload.start_session()
+        self.matches = [match(self.now + 10)]
+        self.now += session_upload.LIVE_INTERVAL_SEC
+
+        def sender(payload):
+            self.sender(payload)
+            self.config(stats_sharing_enabled=False)
+            session_upload.process_once()
+            return 200
+
+        with mock.patch.object(session_upload, "_SENDER_OVERRIDE", sender):
+            session_upload.process_once()
+        self.assertEqual(len(self.sender.payloads), 1)
+        self.assertFalse(session_upload.outbox_path().exists())
+
+    def test_a_failed_live_send_backs_off_and_resets_after_success(self):
+        self.config(stats_sharing_enabled=True)
+        self.sender.statuses = [OSError("offline"), OSError("offline")]
+        session_upload.start_session()
+        self.matches = [match(self.now + 10)]
+        self.now += session_upload.LIVE_INTERVAL_SEC
+        session_upload.process_once()
+        self.now += session_upload.TICK_SEC
+        session_upload.process_once()
+        self.assertEqual(len(self.sender.payloads), 1)
+        self.now += session_upload.BACKOFF_BASE_SEC
+        session_upload.process_once()
+        current = self.outbox()["current"]
+        self.assertEqual(current["attempts"], 2)
+        self.assertEqual(current["next_try"], self.now + 2 * session_upload.BACKOFF_BASE_SEC)
+        self.now = current["next_try"]
+        session_upload.process_once()
+        self.assertEqual(len(self.sender.payloads), 3)
+        self.assertNotIn("next_try", self.outbox()["current"])
+        self.assertEqual(self.outbox()["last_live"], self.now)
+
+    def test_a_new_session_does_not_inherit_the_live_backoff(self):
+        self.config(stats_sharing_enabled=True)
+        self.sender.statuses = [OSError("offline")]
+        session_upload.start_session()
+        self.matches = [match(self.now + 10)]
+        self.now += session_upload.LIVE_INTERVAL_SEC
+        session_upload.process_once()
+        session_upload.start_session()
+        box = self.outbox()
+        self.assertNotIn("next_try", box["current"])
+        self.assertNotIn("next_try", box["pending"][0])
+
+    def test_switching_on_opens_a_session_at_once_and_keeps_an_open_one(self):
+        self.config(stats_sharing_enabled=False)
+        session_upload.open_session()
+        self.assertFalse(session_upload.outbox_path().exists())
+        self.config(stats_sharing_enabled=True)
+        session_upload.open_session()
+        current = self.outbox()["current"]
+        self.assertEqual(current["started"], self.now)
+        self.now += 30
+        session_upload.open_session()
+        self.assertEqual(self.outbox()["current"], current)
+
+    def test_a_locked_outbox_is_not_overwritten(self):
+        self.queue_two_sessions()
+        before = self.outbox()
+        with mock.patch("builtins.open", side_effect=PermissionError("locked")):
+            with self.assertRaises(PermissionError):
+                session_upload._load()
+        with mock.patch.object(session_upload, "_load", side_effect=PermissionError("locked")):
+            with self.assertRaises(PermissionError):
+                session_upload.process_once()
+        self.assertEqual(self.outbox(), before)
+
+    def test_a_torn_character_does_not_lose_the_other_records(self):
+        path = self.dir / "records.jsonl"
+        path.write_bytes(b'{"epoch": 1}\n{"deck": "\xc3\n{"epoch": 2}\n')
+        self.assertEqual(data_log.read_jsonl(path, strict=True), [{"epoch": 1}, {"epoch": 2}])
+
+    def test_the_toggle_never_revives_a_queue_that_could_not_be_deleted(self):
+        import ui
+
+        self.queue_two_sessions()
+        old = {self.outbox()["current"]["session"], *(p["session"] for p in self.outbox()["pending"])}
+        state = {"on": True}
+        window = mock.Mock()
+        window._sharing.get.side_effect = lambda: state["on"]
+        window._sharing.set.side_effect = lambda value: state.update(on=value)
+        window._config_manager.set_stats_sharing_enabled.side_effect = (
+            lambda value: self.config(stats_sharing_enabled=value))
+        window._discard_unsent_statistics = ui.DataLoggingWindow._discard_unsent_statistics
+        # A failing first cleanup must not skip the second one.
+        with mock.patch.object(stats_share, "_clear", side_effect=PermissionError("locked")):
+            ui.DataLoggingWindow._toggle_sharing(window)
+        self.assertFalse(session_upload.outbox_path().exists())
+        ui.DataLoggingWindow._toggle_sharing(window)
+        self.queue_two_sessions()
+        old |= {self.outbox()["current"]["session"], *(p["session"] for p in self.outbox()["pending"])}
+        # The session outbox itself is locked during the switch-off.
+        with mock.patch.object(session_upload, "_clear", side_effect=PermissionError("locked")):
+            ui.DataLoggingWindow._toggle_sharing(window)
+        self.assertTrue(session_upload.outbox_path().exists())
+        ui.DataLoggingWindow._toggle_sharing(window)
+        self.assertEqual(self.outbox()["pending"], [])
+        self.assertNotIn(self.outbox()["current"]["session"], old)
+
 
 if __name__ == "__main__":
     unittest.main()

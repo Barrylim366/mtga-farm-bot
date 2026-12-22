@@ -8,6 +8,8 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -267,6 +269,65 @@ class StatsShareTest(unittest.TestCase):
         self.config(stats_sharing_enabled=True)
         with mock.patch.object(stats_share, "_save", side_effect=OSError("disk full")):
             self.assertFalse(self.record())
+
+    # -- switching off during a send, and the shared secret ----------------
+    def queue_two_batches(self):
+        self.config(stats_sharing_enabled=True)
+        self.record("WB")
+        self.new_session()
+        self.record("UG")  # seals the first batch
+        stats_share._PROCESS_TOKEN = "session-3"
+
+    def test_switching_off_during_a_send_stops_the_remaining_batches(self):
+        for back_on in (False, True):
+            with self.subTest(back_on=back_on):
+                self.sender.payloads.clear()
+                self.queue_two_batches()
+
+                def sender(payload):
+                    self.sender(payload)
+                    self.config(stats_sharing_enabled=False)
+                    stats_share.process_once()
+                    if back_on:
+                        self.config(stats_sharing_enabled=True)
+                    return 201
+
+                with mock.patch.object(stats_share, "_SENDER_OVERRIDE", sender):
+                    stats_share.process_once()
+                self.assertEqual(len(self.sender.payloads), 1)
+                self.assertFalse(stats_share.outbox_path().exists())
+
+    def test_parallel_first_use_creates_one_secret(self):
+        barrier = threading.Barrier(8)
+        values = []
+        writes = []
+        write_text = Path.write_text
+
+        def slow_write(path, *args, **kwargs):
+            writes.append(path)
+            time.sleep(0.05)  # without the lock the others read "missing" now
+            return write_text(path, *args, **kwargs)
+
+        def work():
+            barrier.wait()
+            values.append(stats_share._secret())
+
+        threads = [threading.Thread(target=work) for _ in range(8)]
+        with mock.patch.object(Path, "write_text", slow_write):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(len(values), 8)
+        self.assertEqual(set(values), {stats_share._secret()})
+
+    def test_an_unreadable_secret_is_never_replaced(self):
+        secret = stats_share._secret()
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("locked")):
+            with self.assertRaises(PermissionError):
+                stats_share._secret()
+        self.assertEqual(stats_share._secret(), secret)
 
 
 if __name__ == "__main__":

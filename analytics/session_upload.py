@@ -29,7 +29,8 @@ How it is sent
   replaces the stored copy, so a long run shows up before it ends.
 * Its own background thread, 15 s timeout, retry with backoff; ``429``/``5xx``
   pauses sending until the next UTC day; a queued session older than
-  :data:`MAX_PENDING_AGE_SEC` is dropped. Switching sharing off deletes the queue.
+  :data:`MAX_PENDING_AGE_SEC` is dropped. Switching sharing off deletes the queue,
+  and nothing captured before that is sent afterwards.
 """
 
 from __future__ import annotations
@@ -111,6 +112,10 @@ def _load() -> dict:
             data = json.load(handle)
         if not isinstance(data, dict):
             raise ValueError("not an object")
+    except FileNotFoundError:
+        return _empty()
+    except OSError:
+        raise  # locked right now: an empty outbox would overwrite the queue
     except Exception:
         return _empty()
     box = _empty()
@@ -146,6 +151,13 @@ def _new_current(now: float) -> dict:
     return {"session": str(uuid.uuid4()), "started": now}
 
 
+def _back_off(entry: dict) -> None:
+    """Count one failed attempt and set when the entry may be tried again."""
+    entry["attempts"] = int(entry.get("attempts") or 0) + 1
+    delay = min(BACKOFF_BASE_SEC * (2 ** (entry["attempts"] - 1)), BACKOFF_MAX_SEC)
+    entry["next_try"] = _CLOCK() + delay
+
+
 # --------------------------------------------------------------------------
 # Payload
 # --------------------------------------------------------------------------
@@ -154,7 +166,8 @@ def _read_records() -> tuple[list[dict], list[dict]]:
         return _RECORDS_OVERRIDE()
     import analytics.data_log as data_log
 
-    return data_log.read_matches(), data_log.read_safety_concedes()
+    # strict: a failed read must not look like an empty session.
+    return data_log.read_matches(strict=True), data_log.read_safety_concedes(strict=True)
 
 
 def _in_window(record: dict, started: float, ended: float) -> bool:
@@ -237,15 +250,36 @@ def _http_send(payload: dict) -> int:
 # --------------------------------------------------------------------------
 # Sender
 # --------------------------------------------------------------------------
+def _still_wanted(session: str) -> bool:
+    """Whether a captured session may still be sent.
+
+    The sender works on copies. Switching sharing off deletes the outbox, so a
+    session that is no longer in it must not be sent, even when sharing is back
+    on. A live session that was queued meanwhile still counts.
+    """
+    with _LOCK:
+        if not is_enabled():
+            return False
+        box = _load()
+        return any(isinstance(e, dict) and e.get("session") == session
+                   for e in [box["current"], *box["pending"]])
+
+
 def _send(sender, entry: dict) -> str:
-    """'ok', 'drop', 'pause' or 'retry' for one session window."""
+    """'ok', 'drop', 'pause', 'retry' or 'stale' for one session window."""
     try:
         payload = build_payload(str(entry["session"]), float(entry["started"]), float(entry["ended"]))
+    except OSError as exc:
+        # The records or the secret could not be read right now.
+        stats_share._note(f"session report could not be read: {type(exc).__name__}: {exc}", error=True)
+        return "retry"
     except Exception as exc:
         stats_share._note(f"session report could not be built: {type(exc).__name__}: {exc}", error=True)
         return "drop"
     if payload is None:
         return "ok"  # nothing recorded in that window: nothing to send
+    if not _still_wanted(str(entry["session"])):
+        return "stale"
     try:
         status = sender(payload)
     except Exception:
@@ -271,6 +305,8 @@ def process_once() -> None:
     sender = _SENDER_OVERRIDE or _http_send
     now = _CLOCK()
     with _LOCK:
+        if not is_enabled():
+            return  # switched off since the check above
         box = _load()
         if box["current"] is None:
             box["current"] = _new_current(now)
@@ -281,12 +317,15 @@ def process_once() -> None:
             return
         due = [dict(p) for p in box["pending"] if float(p.get("next_try") or 0.0) <= now]
         live = None
-        if now - float(box.get("last_live") or 0.0) >= LIVE_INTERVAL_SEC:
-            current = box["current"]
+        current = box["current"]
+        if (now - float(box.get("last_live") or 0.0) >= LIVE_INTERVAL_SEC
+                and float(current.get("next_try") or 0.0) <= now):
             live = {"session": current["session"], "started": current["started"], "ended": now}
 
     for entry in due:
         outcome = _send(sender, entry)
+        if outcome == "stale":
+            continue
         with _LOCK:
             box = _load()
             stored = next((p for p in box["pending"] if p.get("session") == entry["session"]), None)
@@ -300,21 +339,30 @@ def process_once() -> None:
                 stats_share._note("session upload paused until next UTC day")
                 return
             else:
-                stored["attempts"] = int(stored.get("attempts") or 0) + 1
-                delay = min(BACKOFF_BASE_SEC * (2 ** (stored["attempts"] - 1)), BACKOFF_MAX_SEC)
-                stored["next_try"] = _CLOCK() + delay
+                _back_off(stored)
                 _save(box)
                 return
             _save(box)
 
     if live is not None:
         outcome = _send(sender, live)
+        if outcome == "stale":
+            return
         with _LOCK:
             box = _load()
+            current = box["current"]
+            if current is None:
+                return  # switched off during the send: leave the outbox deleted
             if outcome == "pause":
                 box["paused_until"] = stats_share._next_utc_midnight(_CLOCK())
-            elif outcome != "retry":
+            elif current.get("session") != live["session"]:
+                return  # a new session began meanwhile and has its own schedule
+            elif outcome == "retry":
+                _back_off(current)
+            else:
                 box["last_live"] = _CLOCK()
+                current.pop("attempts", None)
+                current.pop("next_try", None)
             _save(box)
 
 
@@ -340,6 +388,24 @@ def ensure_started() -> None:
         pass
 
 
+def open_session() -> None:
+    """When sharing is switched on: open a session now, unless one is open.
+
+    The sender thread would only do so on its next tick, and a match recorded
+    before that would lie outside every session.
+    """
+    try:
+        with _LOCK:
+            if is_enabled():
+                box = _load()
+                if box["current"] is None:
+                    box["current"] = _new_current(_CLOCK())
+                    _save(box)
+    except Exception as exc:
+        stats_share._note(f"could not open a session: {type(exc).__name__}: {exc}", error=True)
+    ensure_started()
+
+
 def start_session() -> None:
     """At every bot start: close the previous session and open a new one."""
     try:
@@ -347,6 +413,8 @@ def start_session() -> None:
             return
         now = _CLOCK()
         with _LOCK:
+            if not is_enabled():
+                return  # switched off meanwhile: do not recreate the outbox
             box = _load()
             current = box.get("current")
             if isinstance(current, dict) and current.get("session"):

@@ -769,7 +769,8 @@ website's public Analytics page (`analytics/stats_share.py`).
   timeout. Network errors retry with backoff (same batch id, so nothing is
   counted twice); a `429` or `5xx` stops sending until the next UTC day; a batch
   older than yesterday is dropped.
-- **Switching it off** deletes the unsent outbox immediately.
+- **Switching it off** deletes the unsent outbox immediately; a batch the sender
+  had already picked up is not sent either.
 
 #### Session reports
 
@@ -789,11 +790,14 @@ without the per-match and per-concede rows.
   `runtime/analytics/` while sharing is on, even with local logging switched off.
 - **When:** the previous session is queued at every bot start
   (`runtime/analytics/session_outbox.json`), and a running session is re-sent
-  every two hours; the server replaces the stored copy. Network errors retry with
-  backoff; a `429` or `5xx` pauses until the next UTC day; a queued session older
+  every two hours; the server replaces the stored copy. Network errors, and
+  records that cannot be read at that moment, retry with backoff; a `429` or `5xx` pauses until the next UTC day; a queued session older
   than seven days is dropped. A session too large for the server's 1 MB limit
   drops its oldest concede snapshots first.
-- **Switching it off** deletes the queued session reports immediately.
+- **Switching it off** deletes the queued session reports immediately, and no
+  further report is sent, including one already being prepared (a request already
+  on its way may still finish). Switching it on
+  opens a session at once, so the next match is included.
 
 ## Architecture
 
