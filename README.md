@@ -770,7 +770,9 @@ website's public Analytics page (`analytics/stats_share.py`).
   counted twice); a `429` or `5xx` stops sending until the next UTC day; a batch
   older than yesterday is dropped.
 - **Switching it off** deletes the unsent outbox immediately; a batch the sender
-  had already picked up is not sent either.
+  had already picked up is not sent either (a request already on its way may
+  still finish). If old unsent data cannot be deleted, sharing cannot be switched
+  back on until it can.
 
 #### Session reports
 

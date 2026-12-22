@@ -387,6 +387,7 @@ class SessionUploadTest(unittest.TestCase):
         window._config_manager.set_stats_sharing_enabled.side_effect = (
             lambda value: self.config(stats_sharing_enabled=value))
         window._discard_unsent_statistics = ui.DataLoggingWindow._discard_unsent_statistics
+        shown = lambda: window._status.set.call_args.args[0]
         # A failing first cleanup must not skip the second one.
         with mock.patch.object(stats_share, "_clear", side_effect=PermissionError("locked")):
             ui.DataLoggingWindow._toggle_sharing(window)
@@ -397,10 +398,67 @@ class SessionUploadTest(unittest.TestCase):
         # The session outbox itself is locked during the switch-off.
         with mock.patch.object(session_upload, "_clear", side_effect=PermissionError("locked")):
             ui.DataLoggingWindow._toggle_sharing(window)
+            self.assertIn("could not be deleted", shown())
+            # Still locked: sharing must stay off, in the config and the toggle.
+            ui.DataLoggingWindow._toggle_sharing(window)
+        self.assertFalse(state["on"])
+        self.assertFalse(stats_share.is_enabled())
+        self.assertIn("stays off", shown())
         self.assertTrue(session_upload.outbox_path().exists())
         ui.DataLoggingWindow._toggle_sharing(window)
+        self.assertTrue(state["on"])
+        self.assertEqual(shown(), "")
         self.assertEqual(self.outbox()["pending"], [])
         self.assertNotIn(self.outbox()["current"]["session"], old)
+
+    def test_the_toggle_reports_a_session_that_could_not_be_opened(self):
+        import ui
+
+        self.config(stats_sharing_enabled=False)
+        window = mock.Mock()
+        window._sharing.get.return_value = False
+        window._config_manager.set_stats_sharing_enabled.side_effect = (
+            lambda value: self.config(stats_sharing_enabled=value))
+        window._discard_unsent_statistics = ui.DataLoggingWindow._discard_unsent_statistics
+        with mock.patch.object(session_upload, "_save", side_effect=PermissionError("locked")):
+            ui.DataLoggingWindow._toggle_sharing(window)
+        self.assertTrue(stats_share.is_enabled())
+        self.assertIn("no session could be opened", window._status.set.call_args.args[0])
+
+    def test_switched_back_on_before_the_cleanup_keeps_the_new_session(self):
+        self.config(stats_sharing_enabled=True)
+        for module, prepare in ((session_upload, session_upload.open_session),
+                                (stats_share, lambda: stats_share._save(stats_share._empty_outbox()))):
+            with self.subTest(module=module.__name__):
+                prepare()
+                before = module.outbox_path().read_bytes()
+                # The first read still says off, the one under the lock says on.
+                with mock.patch.object(stats_share, "_flag_state", side_effect=[False, True]):
+                    module.process_once()
+                self.assertEqual(module.outbox_path().read_bytes(), before)
+
+    def test_an_unreadable_outbox_before_the_send_backs_off(self):
+        self.config(stats_sharing_enabled=True)
+        session_upload.start_session()
+        self.matches = [match(self.now + 10)]
+        self.now += 100
+        session_upload.start_session()
+        locked = mock.patch.object(session_upload, "_still_wanted", side_effect=PermissionError("locked"))
+        with locked:
+            session_upload.process_once()
+        self.assertEqual(self.sender.payloads, [])
+        self.assertEqual(self.outbox()["pending"][0]["next_try"],
+                         self.now + session_upload.BACKOFF_BASE_SEC)
+        self.now += session_upload.LIVE_INTERVAL_SEC
+        session_upload.process_once()  # the queued session goes out
+        self.matches.append(match(self.now - 5, match_id="live"))
+        self.now += session_upload.LIVE_INTERVAL_SEC
+        sent = len(self.sender.payloads)
+        with locked:
+            session_upload.process_once()
+        self.assertEqual(len(self.sender.payloads), sent)
+        self.assertEqual(self.outbox()["current"]["next_try"],
+                         self.now + session_upload.BACKOFF_BASE_SEC)
 
 
 if __name__ == "__main__":

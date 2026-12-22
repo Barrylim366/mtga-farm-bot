@@ -147,6 +147,19 @@ def _clear() -> None:
         pass
 
 
+def discard_if_off() -> bool:
+    """Delete the outbox while sharing is off. True when none is left.
+
+    The flag is read under the lock, so an outbox created after sharing was
+    switched back on is never deleted. An unreadable flag deletes nothing.
+    """
+    with _LOCK:
+        if stats_share._flag_state() is not False:
+            return False
+        _clear()
+        return True
+
+
 def _new_current(now: float) -> dict:
     return {"session": str(uuid.uuid4()), "started": now}
 
@@ -278,8 +291,13 @@ def _send(sender, entry: dict) -> str:
         return "drop"
     if payload is None:
         return "ok"  # nothing recorded in that window: nothing to send
-    if not _still_wanted(str(entry["session"])):
-        return "stale"
+    try:
+        if not _still_wanted(str(entry["session"])):
+            return "stale"
+    except OSError as exc:
+        # Without the outbox there is no consent check, so nothing is sent.
+        stats_share._note(f"session outbox could not be read: {type(exc).__name__}: {exc}", error=True)
+        return "retry"
     try:
         status = sender(payload)
     except Exception:
@@ -299,8 +317,7 @@ def process_once() -> None:
     if state is None:
         return  # config unreadable right now: neither send nor delete
     if state is False:
-        with _LOCK:
-            _clear()
+        discard_if_off()
         return
     sender = _SENDER_OVERRIDE or _http_send
     now = _CLOCK()
@@ -388,12 +405,16 @@ def ensure_started() -> None:
         pass
 
 
-def open_session() -> None:
+def open_session() -> bool:
     """When sharing is switched on: open a session now, unless one is open.
+
+    True when a session is open afterwards. On False the sender thread opens one
+    on a later tick.
 
     The sender thread would only do so on its next tick, and a match recorded
     before that would lie outside every session.
     """
+    opened = False
     try:
         with _LOCK:
             if is_enabled():
@@ -401,9 +422,11 @@ def open_session() -> None:
                 if box["current"] is None:
                     box["current"] = _new_current(_CLOCK())
                     _save(box)
+                opened = True
     except Exception as exc:
         stats_share._note(f"could not open a session: {type(exc).__name__}: {exc}", error=True)
     ensure_started()
+    return opened
 
 
 def start_session() -> None:

@@ -264,6 +264,19 @@ def _clear() -> None:
         pass
 
 
+def discard_if_off() -> bool:
+    """Delete the outbox while sharing is off. True when none is left.
+
+    The flag is read under the lock, so an outbox created after sharing was
+    switched back on is never deleted. An unreadable flag deletes nothing.
+    """
+    with _LOCK:
+        if _flag_state() is not False:
+            return False
+        _clear()
+        return True
+
+
 #: Identifies the current bot session; a batch opened under another token
 #: belongs to an earlier session. Renewed by :func:`start_session`.
 _PROCESS_TOKEN = uuid.uuid4().hex
@@ -391,8 +404,7 @@ def process_once() -> None:
     if state is None:
         return  # config unreadable right now: neither send nor delete
     if state is False:
-        with _LOCK:
-            _clear()
+        discard_if_off()
         return
     sender = _SENDER_OVERRIDE or _http_send
     now = _CLOCK()
