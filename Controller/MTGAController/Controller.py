@@ -161,6 +161,10 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
     # Controller.__new__) still serialise correctly; __init__ replaces it with a
     # per-instance lock.
     __stall_watchdog_lock = threading.RLock()
+    # Guards the damage-assignment state below, shared by the log thread and the
+    # Done workers. Never held while clicking, searching the screen or sleeping.
+    __assign_damage_lock = threading.RLock()
+    __assign_damage_generation = 0
 
     def __init__(
         self,
@@ -212,8 +216,16 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         # neither is evidence about a preceding scry/surveil prompt.
         self.__decision_recovery_timer = None
         self.__decision_recovery_generation = 0
+        self.__assign_damage_lock = threading.RLock()
         self.__assign_damage_execution_thread = None
         self.__assign_damage_in_progress = False
+        self.__assign_damage_step = None
+        # Bumped by every arm. A Done worker whose number is no longer current
+        # has been replaced and must neither click nor clear shared state.
+        self.__assign_damage_generation = 0
+        # A request for the next damage step that arrived while the previous
+        # step's handler was still confirming its Done (see the arm branch).
+        self.__assign_damage_followup = False
         self.__mulligan_execution_thread = None
         self.__mulligan_decision_armed = False
         self.__inactivity_timer = None
@@ -5094,7 +5106,7 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         if self._click_image_in_scaled_arena_region(
             event_play, "STARTER_EVENT_PLAY", rel_region=self._EVENT_PLAY_ROI,
             confidence=0.80, timeout=2.0,
-            action_guard=self._starter_navigation_may_act,
+            action_guard=self._queue_join_may_act,
         ):
             bot_logger.log_info("Starter: re-queued from event landing page via Play button.")
             time.sleep(1.0)
@@ -5751,7 +5763,7 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
             return False
         if not self._press_starter_event_play() and not self._click_image_in_scaled_arena_region(
             play_btn, "STARTER_PLAY_CONFIRM", rel_region=play_confirm_roi, confidence=0.80,
-            timeout=1.5, action_guard=self._starter_navigation_may_act,
+            timeout=1.5, action_guard=self._queue_join_may_act,
         ):
             bot_logger.log_info("Starter: no separate Play button (likely launched from Resume).")
 
@@ -6384,9 +6396,22 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         if self._navigate_to_home():
             self._starter_dead_ends = 0
 
+    def _queue_join_may_act(self) -> bool:
+        """Starter navigation may act and no network-error backoff is running.
+
+        Only the event page's Play press joins the queue, so only it waits out
+        the backoff: a pass already under way when the OK is clicked must not
+        press Play straight back into the refusal.
+        """
+        if self._network_hold_active():
+            return False
+        return self._starter_navigation_may_act()
+
     def _click_starter_button(self, template: str, label: str) -> bool:
         """Click one of the event's bottom-right pill buttons by template."""
-        if not self._starter_navigation_may_act():
+        guard = (self._queue_join_may_act if label == "STARTER_EVENT_PLAY"
+                 else self._starter_navigation_may_act)
+        if not guard():
             return False
         path = os.path.join(self._buttons_dir(), template)
         if not os.path.exists(path):
@@ -6395,7 +6420,7 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         if self._click_image_in_scaled_arena_region(
             path, label, rel_region=self._EVENT_PLAY_ROI,
             confidence=self._STARTER_SCREEN_CONFIDENCE, timeout=1.5,
-            action_guard=self._starter_navigation_may_act,
+            action_guard=guard,
         ):
             return True
         bot_logger.log_error(f"Starter: {template} was detected but no longer clickable.")
@@ -7557,6 +7582,8 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         if self._switch_became_due_before_play("Post-login"):
             return False
         time.sleep(1.0)
+        if self._network_hold_blocks_play("Post-login"):
+            return False
         if not self._click_image_in_scaled_arena_region(
             play_btn,
             "POST_LOGIN_PLAY_CONFIRM",
@@ -7845,6 +7872,8 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         if self._stop_requested or self.check_play_time_limit():
             return
         if self._switch_became_due_before_play("Queue"):
+            return
+        if self._network_hold_blocks_play("Queue"):
             return
         bot_logger.log_info("Queue attempt: clicking queue button.")
         bot_logger.log_click(target[0], target[1], "QUEUE_BUTTON")
@@ -11431,12 +11460,26 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         self._mulligan_count = 0
         return True
 
-    def click_assign_damage_done(self):
-        """Click the Done button during damage assignment"""
+    def click_assign_damage_done(self, generation=None):
+        """Click the Done button during damage assignment.
+
+        generation identifies the arm this worker answers (default: the current
+        one). The worker keeps its own starting step: the shared one can be
+        cleared or re-armed for regular damage while the worker sleeps.
+        """
         runtime_status.set_mode("in_game", bot_state=str(self._get_state_from_log()))
         button_img = os.path.join(self._buttons_dir(), "assign_damage_done.png")
+        with self.__assign_damage_lock:
+            if generation is None:
+                generation = self.__assign_damage_generation
+            own_step = None
+            if self.__owns_assign_damage(generation):
+                if self.__assign_damage_step is None:
+                    # The request can arrive before its turn info; pin the step now.
+                    self.__assign_damage_step = self.__current_assign_damage_step()
+                own_step = self.__assign_damage_step
         try:
-            if not self._is_assign_damage_step_active():
+            if not self.__assign_damage_still_open(generation, own_step):
                 bot_logger.log_info("ASSIGN_DAMAGE_DONE aborted: combat damage step no longer active.")
                 return
             arena = self._ensure_arena_region(force_reacquire=True)
@@ -11467,9 +11510,13 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
                             f"ASSIGN_DAMAGE_DONE template located at {template_point} in region={template_region}."
                         )
                         for attempt in range(1, 4):
+                            # The image search takes seconds: the step may be over.
+                            if not self.__assign_damage_still_open(generation, own_step):
+                                bot_logger.log_info("ASSIGN_DAMAGE_DONE stopped: request no longer open.")
+                                return
                             self._click_abs(template_point[0], template_point[1], f"ASSIGN_DAMAGE_DONE_IMG_{attempt}")
                             time.sleep(0.45)
-                            if not self._is_assign_damage_step_active():
+                            if not self.__assign_damage_still_open(generation, own_step):
                                 bot_logger.log_info(
                                     f"ASSIGN_DAMAGE_DONE completed after template attempt {attempt}."
                                 )
@@ -11510,9 +11557,12 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
                 )
                 return
             for attempt in range(1, 4):
+                if not self.__assign_damage_still_open(generation, own_step):
+                    bot_logger.log_info("ASSIGN_DAMAGE_DONE stopped: request no longer open.")
+                    return
                 self._click_abs(target[0], target[1], f"ASSIGN_DAMAGE_DONE_{attempt}")
                 time.sleep(0.45)
-                if not self._is_assign_damage_step_active():
+                if not self.__assign_damage_still_open(generation, own_step):
                     bot_logger.log_info(
                         f"ASSIGN_DAMAGE_DONE completed after attempt {attempt}."
                     )
@@ -11526,14 +11576,34 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
                 source=source,
             )
         finally:
-            self.__clear_assign_damage_state("assign damage click routine finished")
+            self.__release_assign_damage(generation, "assign damage click routine finished")
 
     def _is_assign_damage_step_active(self) -> bool:
         try:
             turn_info = self.updated_game_state.get_turn_info() or {}
-            return str(turn_info.get("step") or "") == "Step_CombatDamage"
+            step = str(turn_info.get("step") or "")
         except Exception:
             return False
+        # First strike / double strike asks for an assignment in its own step.
+        # Accepting only Step_CombatDamage aborted the handler there, and the
+        # open AssignDamageReq ran into the stall concede: 10 of 162 safety
+        # concedes (25 Nov - 12 Dec), all ahead on life.
+        if step not in self._ASSIGN_DAMAGE_STEPS:
+            return False
+        # Done is confirmed by the step moving on. First strike moves on to
+        # Step_CombatDamage, which is itself a damage step, so once the
+        # handler knows its step only that step counts as still open.
+        armed_step = self.__assign_damage_step
+        return armed_step is None or step == armed_step
+
+    _ASSIGN_DAMAGE_STEPS = ("Step_CombatDamage", "Step_FirstStrikeDamage")
+
+    def __current_assign_damage_step(self):
+        try:
+            step = str((self.updated_game_state.get_turn_info() or {}).get("step") or "")
+        except Exception:
+            return None
+        return step if step in self._ASSIGN_DAMAGE_STEPS else None
 
     def __should_pause_for_assign_damage(self) -> bool:
         return bool(self.__assign_damage_in_progress and self._is_assign_damage_step_active())
@@ -11565,24 +11635,83 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
     def __end_declare_blocks_pause(self) -> None:
         self.__declaring_blocks_until = 0.0
 
-    def __clear_assign_damage_state(self, reason: str) -> None:
-        if self.__assign_damage_execution_thread is not None:
-            try:
-                self.__assign_damage_execution_thread.cancel()
-            except Exception:
-                pass
-            self.__assign_damage_execution_thread = None
-        if self.__assign_damage_in_progress:
-            bot_logger.log_info(f"ASSIGN_DAMAGE_CLEAR: {reason}")
-        self.__assign_damage_in_progress = False
+    def __owns_assign_damage(self, generation) -> bool:
+        with self.__assign_damage_lock:
+            return bool(
+                self.__assign_damage_in_progress
+                and generation == self.__assign_damage_generation
+            )
 
-    def __run_assign_damage_done(self) -> None:
-        self.__assign_damage_execution_thread = None
+    def __assign_damage_still_open(self, generation, own_step) -> bool:
+        """True while this worker's own request is the one waiting for Done."""
+        return (
+            own_step is not None
+            and self.__owns_assign_damage(generation)
+            and self.__current_assign_damage_step() == own_step
+        )
+
+    def __arm_assign_damage(self, why: str) -> None:
+        with self.__assign_damage_lock:
+            self.__assign_damage_generation += 1
+            self.__assign_damage_in_progress = True
+            self.__assign_damage_followup = False
+            self.__assign_damage_step = self.__current_assign_damage_step()
+            self.__assign_damage_execution_thread = self._input_timer(
+                1.0, self.__run_assign_damage_done, args=(self.__assign_damage_generation,)
+            )
+            self.__assign_damage_execution_thread.start()
+        bot_logger.log_info(f"ASSIGN_DAMAGE_ARMED: {why}")
+
+    def __arm_assign_damage_followup(self) -> None:
+        """Answer a request that was parked while another handler was active."""
+        with self.__assign_damage_lock:
+            if self.__assign_damage_followup and not self.__assign_damage_in_progress:
+                self.__arm_assign_damage("follow-up request for the next damage step")
+
+    def __clear_assign_damage_state(self, reason: str) -> None:
+        with self.__assign_damage_lock:
+            if self.__assign_damage_execution_thread is not None:
+                try:
+                    self.__assign_damage_execution_thread.cancel()
+                except Exception:
+                    pass
+                self.__assign_damage_execution_thread = None
+            if self.__assign_damage_in_progress:
+                bot_logger.log_info(f"ASSIGN_DAMAGE_CLEAR: {reason}")
+            self.__assign_damage_in_progress = False
+            self.__assign_damage_step = None
+
+    def __release_assign_damage(self, generation, reason: str) -> None:
+        """Clear the shared state, but only if this worker still owns it."""
+        with self.__assign_damage_lock:
+            if self.__owns_assign_damage(generation):
+                self.__clear_assign_damage_state(reason)
+
+    def __clear_assign_damage_if_step_left(self) -> None:
+        with self.__assign_damage_lock:
+            if self.__assign_damage_in_progress and not self._is_assign_damage_step_active():
+                self.__clear_assign_damage_state("left the combat damage step")
+                # The clear may have cancelled the worker that would have
+                # picked up the parked request, so hand it over here.
+                self.__arm_assign_damage_followup()
+
+    def __run_assign_damage_done(self, generation=None) -> None:
+        with self.__assign_damage_lock:
+            if generation is None:
+                generation = self.__assign_damage_generation
+            if not self.__owns_assign_damage(generation):
+                # Cleared or replaced after the timer had already fired.
+                return
+            self.__assign_damage_execution_thread = None
         try:
-            self.click_assign_damage_done()
+            self.click_assign_damage_done(generation)
+            self.__arm_assign_damage_followup()
         except Exception as e:
             bot_logger.log_error(f"ASSIGN_DAMAGE_DONE worker failed: {e}")
-            self.__clear_assign_damage_state("assign damage worker exception")
+            with self.__assign_damage_lock:
+                self.__release_assign_damage(generation, "assign damage worker exception")
+                if not self.__assign_damage_in_progress:
+                    self.__assign_damage_followup = False
 
     def _write_assign_damage_debug_bundle(
         self,
@@ -11817,7 +11946,9 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         self.__clear_pending_select_n_state("Concession failed: restarting selection worker")
         self.__select_n_token_counter += 1
         self.__pending_card_prompt = None
-        self.__assign_damage_in_progress = False
+        with self.__assign_damage_lock:
+            self.__clear_assign_damage_state("Concession failed: restarting damage worker")
+            self.__assign_damage_followup = False
         self.__mulligan_decision_armed = False
         self.__end_declare_blocks_pause()
         payload = {"greToClientEvent": {"greToClientMessages": [message]}}
@@ -11937,10 +12068,13 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
             self.__concession_claim_reason = reason
             self.__conceded_match_id = self.__live_match_id
             self.__concede_completed_event.clear()
+        # Read what the watchdog was waiting on before the clear below wipes it;
+        # until 16 Dec the concede dataset never knew which prompt stalled.
+        watchdog_snapshot = self.__stall_snapshot_for_data_log()
         self.__clear_stall_watchdog("concession claimed")
         self.__cancel_emergency_concede_timer("concession claimed")
         # Local dataset: the board as it stood when the concession was claimed.
-        self._record_safety_concede(reason)
+        self._record_safety_concede(reason, *watchdog_snapshot)
         bot_logger.log_info(f"CONCEDE_CLAIMED: reason={reason}")
         return True
 
@@ -12195,7 +12329,20 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         except Exception:
             return False
 
-    def _record_safety_concede(self, reason: str) -> None:
+    def __stall_snapshot_for_data_log(self) -> tuple:
+        """(watchdog describe(), last request to our seat), or (None, None).
+
+        Read-only: it never creates a tracker or touches its state.
+        """
+        try:
+            tracker = getattr(self, "_Controller__decision_watchdog", None)
+            if tracker is None:
+                return None, None
+            return tracker.describe(), getattr(tracker, "last_local_request", None)
+        except Exception:
+            return None, None
+
+    def _record_safety_concede(self, reason: str, watchdog=None, pending_request=None) -> None:
         """Append one line to the local safety-concede dataset (no-op when off)."""
         try:
             import analytics.data_log as data_log
@@ -12203,6 +12350,8 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
             if not data_log.is_enabled():
                 return
             data_log.record_safety_concede(
+                watchdog=watchdog,
+                pending_request=pending_request,
                 reason=reason,
                 match_id=self.last_match_id(),
                 mode=self._game_mode,
@@ -12900,6 +13049,7 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         self._mulligan_count = 0
         self._mulligan_pending_done = False
         self._starter_dead_ends = 0
+        self._reset_network_error_streak()
         self.__clear_cast_ack_attempts("reset_for_new_game")
         self.__group_prompt_seq += 1
         self.__group_prompt_match_id = None
@@ -13247,13 +13397,25 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         elif pattern == self.patterns["assign_damage"]:
             # Wait a small delay to ensure UI is ready
             runtime_status.set_mode("in_game", bot_state=str(current_state))
-            if not self.__assign_damage_in_progress:
-                self.__assign_damage_in_progress = True
-                self.__assign_damage_execution_thread = self._input_timer(1.0, self.__run_assign_damage_done)
-                self.__assign_damage_execution_thread.start()
-                bot_logger.log_info("ASSIGN_DAMAGE_ARMED: scheduled assign damage done handler")
-            else:
-                bot_logger.log_info("ASSIGN_DAMAGE_ARMED: duplicate AssignDamageReq ignored while handler is active")
+            with self.__assign_damage_lock:
+                if not self.__assign_damage_in_progress:
+                    self.__arm_assign_damage("scheduled assign damage done handler")
+                else:
+                    armed = self.__assign_damage_step
+                    step = self.__current_assign_damage_step()
+                    if armed and step and step != armed:
+                        # Accepting first strike's Done moves straight on to
+                        # regular damage, whose own AssignDamageReq can arrive
+                        # while the first handler is still confirming. Dropping
+                        # it as a duplicate left it unanswered: the first handler
+                        # then saw its step end, cleared, and nobody answered.
+                        self.__assign_damage_followup = True
+                        bot_logger.log_info(
+                            f"ASSIGN_DAMAGE_ARMED: request for {step} while the {armed} handler "
+                            "finishes; answering it next."
+                        )
+                    else:
+                        bot_logger.log_info("ASSIGN_DAMAGE_ARMED: duplicate AssignDamageReq ignored while handler is active")
         elif pattern == self.patterns["declare_attackers"]:
             runtime_status.set_mode("in_game", bot_state=str(current_state))
             self.__handle_declare_attackers_req(line_containing_pattern)
@@ -13977,6 +14139,10 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
                     "finished, but other accounts may still owe quests or wins"
                 )
                 return
+            # Arena refused the last join ("Network Error"): wait out the
+            # backoff instead of pressing Play into the same refusal.
+            if self._queue_on_network_hold():
+                continue
             self._probe_report_dialog_if_queue_is_stuck()
             self.start_game_from_home_screen()
             time.sleep(3.0)
@@ -21337,8 +21503,7 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         turn_info_dict = self.updated_game_state.get_turn_info()
         runtime_status.touch_playerlog_event(state=str(self._get_state_from_log()), turn_info=turn_info_dict)
         runtime_status.set_mode("in_game", bot_state=str(self._get_state_from_log()), turn_info=turn_info_dict or {})
-        if self.__assign_damage_in_progress and not self._is_assign_damage_step_active():
-            self.__clear_assign_damage_state("left Step_CombatDamage")
+        self.__clear_assign_damage_if_step_left()
         is_complete = self.updated_game_state.is_complete()
         pending_count = self.updated_game_state.get_pending_message_count()
         stack_count = self.updated_game_state.get_zone_object_count("ZoneType_Stack")

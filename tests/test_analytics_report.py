@@ -137,6 +137,26 @@ class ReportTest(unittest.TestCase):
         self.assertIn("cards:Cards", html)
         self.assertIn("Island", html)
         self.assertIn("Outside hand", html)
+
+    def test_a_concedes_only_export_does_not_show_match_tiles_as_zero(self):
+        # Regression: the concedes export carries no match rows, yet the summary
+        # row showed "0 Matches / 0% Concede rate" beside "80 Concede events".
+        _seed([match(), match(result="lost")], [concede(), concede()])
+        html = report.build_report(dataset="concedes")
+        payload = json.loads(html.split("const DATA = ", 1)[1].split(";\nconst $", 1)[0])
+        self.assertEqual(payload["matches"], [])
+        self.assertFalse(payload["show"]["matches"])
+        self.assertEqual(len(payload["concedes"]), 2)
+        # The tile row branches on the dataset before building any match tile.
+        kpis = html.split("function kpis(", 1)[1]
+        self.assertLess(kpis.index("if (!DATA.show.matches)"), kpis.index("['Matches'"))
+        self.assertIn("function concedeKpis", html)
+        concede_tiles = html.split("function concedeKpis", 1)[1].split("function kpis(", 1)[0]
+        for label in ("Concede events", "With target prompt", "Top reason"):
+            self.assertIn(label, concede_tiles)
+        for label in ("'Matches'", "'Win rate'", "'Concede rate'"):
+            self.assertNotIn(label, concede_tiles)
+
     def test_matchup_matrix_splits_by_deck_pair(self):
         records = [
             match(deck="WB", result="won", day="2026-12-01"),

@@ -51,6 +51,10 @@ class DecisionWatchdog:
         self._request_state_id = -1
         self._local_timer = None
         self._opponent_request_scope = None
+        # The last request addressed to our seat, of any kind, for the data log
+        # only. ``pending.request`` drives the post-concession resume and is not
+        # set for priority, so it cannot double as this.
+        self.last_local_request = None
 
     def clear(self, reason="decision completed"):
         self.pending = None
@@ -65,6 +69,7 @@ class DecisionWatchdog:
         self._request_state_id = -1
         self._local_timer = None
         self._opponent_request_scope = None
+        self.last_local_request = None
 
     def _scope(self, match_id, turn):
         scope = (turn.get("turnNumber"), turn.get("phase"), turn.get("step"))
@@ -76,6 +81,7 @@ class DecisionWatchdog:
             self._request_state_id = -1
             self._opponent_request_scope = None
             self._local_timer = None
+            self.last_local_request = None
         if self.scope is not None and scope != self.scope:
             self.clear("turn or phase advanced")
             self._local_timer = None
@@ -114,10 +120,25 @@ class DecisionWatchdog:
             self.pending.last_progress_at = self.clock()
             self.reason = "concession failed; resumed gameplay"
 
+    @staticmethod
+    def _is_shared_notice(msg, seat):
+        """A PromptReq sent to both seats is a notice, not a choice for us.
+
+        MTGA sends them around the mulligan (promptId 36/37) to every seat,
+        while ``decisionPlayer`` is the opponent. Counting one as a local
+        decision let a slow opponent mulligan run our 30 s stall watchdog
+        out: 22 of 162 safety concedes (25 Nov - 12 Dec) were games we
+        conceded before turn 1 for that reason alone.
+        """
+        seats = msg.get("systemSeatIds") or []
+        return (msg.get("type") == "GREMessageType_PromptReq"
+                and any(s != seat for s in seats))
+
     def observe_requests(self, payload, match_id, seat, turn):
         if not match_id or seat is None:
             return
-        messages = payload.get("greToClientEvent", {}).get("greToClientMessages", [])
+        messages = [m for m in payload.get("greToClientEvent", {}).get("greToClientMessages", [])
+                    if not self._is_shared_notice(m, seat)]
         local_requests = any(seat in (m.get("systemSeatIds") or []) and
                              str(m.get("type", "")).startswith("GREMessageType_") and
                              str(m.get("type", "")).endswith("Req") for m in messages)
@@ -150,6 +171,7 @@ class DecisionWatchdog:
                 continue
             self._scope(match_id, turn)
             self._opponent_request_scope = None
+            self.last_local_request = deepcopy(msg)
             state_id = msg.get("gameStateId")
             if isinstance(state_id, int):
                 self._request_state_id = max(self._request_state_id, state_id)
