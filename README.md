@@ -74,6 +74,19 @@ Login notifications are also recognised from Player.log rather than the screen a
 
 The post-match **Did you have fun in the match?** survey is handled by matching and clicking its **happy face**. The same popup checks look for Claim/Continue controls and the happy face, including while dismissing the match result. Immediate post-match handling clicks a detected face without the background recovery delay; if the survey appears later, background recovery catches it after five seconds without progress. Happy-face matching uses a 0.97 threshold to distinguish it from the sad face. Reconnect retains priority over the survey, and the survey takes priority over Continue text behind it.
 
+When Arena's server refuses to start a match, Arena shows **Network Error: Unable to join event. Please try again later.** with a single OK button. The bot recognises it by its title and OK button, using only the band across the middle of the screen, so overlays at the edges of the window don't affect it. It presses OK after 5 seconds when Arena's own log also shows the refusal ("Error joining event queue") with nothing newer after it. If only the screen shows the pop-up, it waits 30 seconds before pressing OK. While the pop-up is up, no other pop-up click or Home navigation goes through. After each refusal the bot waits before pressing Play again: 1, 2, 5 and 10 minutes, then every 15 minutes. A completed match resets the count. Before this, the pop-up swallowed every click and the bot looped on the event page for 90 minutes without queueing again.
+
+After the 4th refusal in a row (about 8 minutes), the bot restarts Arena itself (Windows only). This covers an out-of-date client, which keeps being refused until it restarts and installs its update. The bot stops its session and closes Arena: it asks first, and forces it only after 30 seconds. It then starts Arena the way it was installed: through MTGALauncher, so a pending update is installed, through Steam for a Steam install, or by the game itself otherwise. Because the bot starts Arena, Arena always runs at the bot's own integrity level. The bot waits for the game window and for Arena's new log to reach Home or the login screen. It signs the same account back in if needed, then presses Start again. A full Stop and Start is needed because Arena begins a new Player.log on launch. While this runs, `status.json` reports `mode=arena_restart`, so a scheduler that restarts stopped bots leaves it alone. There are at most 2 restarts in 6 hours. After that the bot keeps backing off. While a restart runs, Start and the Account Manager's Log In are blocked. Stop (the button, the mouse-wheel hotkey, or closing the window) cancels it before its next step. The resumed session keeps its original max-play-hours deadline. If the deadline ran out during the restart, the session ends the way an expired limit always does.
+
+After the launcher installs an update it opens Arena as administrator (elevated). A bot running normally cannot click in an elevated Arena: Windows discards its input without an error. The bot fixes this the way a person does, by closing Arena and opening the game again, which brings it back at the bot's own level:
+
+- Pressing Start against an elevated Arena offers to reopen it, then starts the bot.
+- The bot's own Arena restart checks Arena's level once Arena is back, and reopens it if the update left it elevated.
+
+An Arena elevated through the usual admin prompt (the launcher's, or Run as administrator) lets the bot close it. One started by a scheduled task does not ("Access is denied"). For that case only, the bot offers a small helper: a scheduled task named "Burning Lotus - Close Arena" that runs as administrator, has no schedule, and whose only command closes Arena (readable in Task Scheduler; it runs no file from the bot's folder). The bot starts it when needed, but it is not restricted to the bot: any program running as the same Windows user can start it, and the most that does is close Arena. Windows asks you to approve it once. It ends only the Arena processes it finds when it starts. That normally spares the client the bot reopens, but it is not a guarantee: if the old Arena exits by itself just before the helper looks, the helper can find the reopened client and close that instead. It is not offered on a Windows account that is not an administrator: a task running as that account could not close an elevated Arena either, so the bot asks you to close and reopen Arena yourself. Without the helper, the bot's own restart stops with that reason instead.
+
+A bot that itself runs as administrator (such as a scheduler run elevated) matches an elevated Arena and needs none of this. The bot allows up to 30 minutes for the launcher to update the client and open the game window, then up to 2 hours for Arena to download its in-client data (it can be 10-15 GB) and reach Home or the login screen. If a restart fails (Arena won't close, doesn't come back in that time, or the sign-in fails), the bot stays stopped and says why in its log.
+
 Reward recovery runs before quest reroll and Home navigation. While a verified popup is waiting to be handled, reroll and deck navigation pause. Text checks include buttons that say only **Claim**. If text recognition misses, recovery waits for a later observation; it never falls back to the generic orange Claim-button shape. After three consecutive unrecognized-screen checks, Starter navigation uses a Continue-position click, followed by a centre click only if a fresh check still reports an unrecognized screen in the same Arena window. A recognized page, a popup, changed or invalid geometry, or a failed check prevents the centre click. Claim, Claim Rewards, Click to Continue, the happy face and Reconnect take priority over generic clicks. The fallback rechecks that matchmaking/gameplay has not started before sending input, rejects unsupported or off-screen window geometry, and sends no clicks if window focusing fails on Windows.
 
 During cost payment, the bot looks for **Auto Pay** if Submit is unavailable. If another selection is still using the controller, payment retries for up to 16 seconds while the same payment prompt remains active. Normal play stays paused until the game acknowledges advancement after payment.
@@ -221,7 +234,15 @@ confirmed progress on a decision Arena is waiting for it to complete**. This
 covers normal play, mulligans, attacks, blocks, targets, costs, and other choices.
 Requests addressed to the bot and Arena's local decision timers establish whose
 decision it is, even when the priority fields disagree. Waiting for the opponent
-does not count as a bot stall.
+does not count as a bot stall. That includes the prompt Arena sends to **both**
+players while the opponent decides on a mulligan: it is a notice, not a choice
+for the bot, so a slow opponent mulligan no longer concedes a game before turn 1.
+
+Damage assignment is answered in the first-strike damage step as well as the
+regular one. Before, only the regular step was recognised, so a first-strike or
+double-strike creature that had to split damage left the request open until the
+watchdog conceded. When both steps ask, each request gets its own handler, and the
+first-strike handler stops clicking as soon as its own step is over.
 
 Accepted partial progress, such as assigning another blocker or selecting another
 required target, restarts the countdown. Repeated clicks, duplicate requests,
@@ -716,6 +737,25 @@ Enable either dataset in **Settings → Data Logging**:
   concession, with the board at that moment: cards in hand, cards outside the hand
   (graveyard and exile), both battlefields, both stacks, whether the top of the
   library was revealed, and whether a target or choice prompt was pending.
+  Since 16 Dec 2026 each line also records which prompt the stall watchdog was
+  waiting on (and for how long), the turn, phase, step and whose decision it was,
+  both life totals, and a trimmed copy of the last request Arena sent the bot
+  (its options and targets, with the cards they point at named). Triggered and
+  activated abilities on the stack are named after their source card ("… (ability)")
+  and tokens after their type and stats ("Cat token 1/1"); before this both showed
+  as unknown cards. Each card carries its instance id, so a request's targets can be
+  matched to the board. Older lines simply lack the new fields.
+  "Outside the hand" is also broken down per zone for both players: graveyard and
+  exile (each card marked with what Arena says it can do right now, e.g. cast from
+  the graveyard), known library cards (revealed or looked at) with their position
+  from the top, revealed cards, anything mid-cast in the pending zone, and the
+  command zone. A `castable` list gives everything the bot could cast, play or
+  activate at that moment from any zone (mana abilities left out), and
+  `zone_counts` gives hand, library, graveyard, exile and battlefield sizes for both
+  players. Arena keeps one shared battlefield and one shared exile, so each card is
+  credited by its owner (exile) or controller (battlefield, so a stolen creature counts
+  for the side it fights for). Face-down cards Arena does not describe are counted
+  under `exile_unknown_owner`. The old `outside_hand` field is kept for older reports.
 
 Each line is appended and flushed immediately, so the data survives both
 `runtime/logs/bot.log` being truncated on the next start and Arena's `Player.log`
@@ -738,6 +778,11 @@ rate, average game length and safety-concede rate), a **game length** breakdown
 win rate and average length for each), and a sortable concede table with expandable
 card lists. Every section filters live by date range, mode and deck. Reports
 are written to `runtime/analytics/reports/` and opened automatically.
+
+A **Concedes** report contains no match rows, so it cannot know a win rate or a
+concede *rate*. Its KPI cards describe the events instead: count, days covered,
+events per day, how many had a target or choice prompt pending, average hand size,
+and the most common reason. Use **Both** to see the concede rate against matches.
 
 ## Architecture
 
