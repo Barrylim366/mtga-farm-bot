@@ -12105,11 +12105,20 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
         datasets, which must not contain either.
         """
         try:
-            if self._game_mode == "starter" and self._starter_selected_deck:
+            if self._game_mode == "starter":
+                # A starter match never takes a historic label. When the bot did
+                # not pick the deck itself (no quest colour, so Arena kept the
+                # event's deck), the deck is read from the event course in
+                # Player.log; on 2026-12-20 8 of 9 matches had no label otherwise
+                # and the winrate sharing dropped them.
                 selection = self._starter_selected_deck
+                account = (self._current_account_screen_name or "").strip().casefold()
                 if isinstance(selection, (tuple, list)) and len(selection) >= 2:
-                    return str(selection[1])
-                return str(selection)
+                    if not account or str(selection[0]) == account:
+                        return str(selection[1])
+                elif selection:
+                    return str(selection)
+                return self._read_starter_course_deck_code()
             if self._historic_selected_deck:
                 account = (self._current_account_screen_name or "").strip().casefold()
                 value = self._historic_selected_deck.get(account)
@@ -12119,6 +12128,66 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
             return str(self._preferred_historic_deck or "")
         except Exception:
             return ""
+
+    _STARTER_COURSE_EVENT = '"InternalEventName":"DualColorPrecons"'
+    _STARTER_COURSE_DECK_RE = re.compile(r"Precon_EPPFDN_([WUBRG]{2})\b")
+
+    def _read_starter_course_deck_code(self) -> str:
+        """The Starter Deck Duel deck from the newest event course in Player.log.
+
+        MTGA answers EventGetCoursesV2 on every Home load with one line per
+        account that lists each joined event and its deck, e.g.
+        ``"InternalEventName":"DualColorPrecons", ... "CourseDeckSummary":{...
+        "Name":"?=?Loc/Decks/Precon/Precon_EPPFDN_WG"``. The colour pair is not
+        always in our order (``RB``, ``UW``), so it is mapped by its colours.
+
+        Only the log written since the last account switch is read, so another
+        account's course never labels this one's match. Returns '' when nothing
+        readable is there.
+        """
+        if not self._log_path:
+            return ""
+        try:
+            floor = int(self._quests_valid_from_offset or 0)
+            if floor > 0 and self._get_log_size(self._log_path) < floor:
+                floor = 0  # rotated log: it holds only this session
+            # The course line is written on the Home load before the queue, and
+            # a long match writes megabytes of GRE traffic after it, so a small
+            # tail can miss it. Player.log starts fresh with every Arena launch
+            # (tens of MB at most); one read at match end is cheap.
+            text = self._read_log_since(
+                self._log_path, start_offset=floor, max_bytes=64_000_000, prefer_newest=True,
+            )
+            if not text:
+                return ""
+            idx = text.rfind(self._STARTER_COURSE_EVENT)
+            if idx == -1:
+                return ""
+            start = text.rfind("\n", 0, idx) + 1
+            end = text.find("\n", idx)
+            line = text[start:end if end != -1 else len(text)].strip()
+            # Parse the one line rather than slicing around the marker: other
+            # lines (deck lists) name every precon, and field order inside a
+            # course is not ours to rely on.
+            brace = line.find("{")
+            data = json.loads(line[brace:]) if brace != -1 else {}
+            courses = data.get("Courses") if isinstance(data, dict) else None
+            for course in courses or []:
+                if not isinstance(course, dict) or course.get("InternalEventName") != "DualColorPrecons":
+                    continue
+                summary = course.get("CourseDeckSummary") or {}
+                for field in ("Name", "Description"):
+                    m = self._STARTER_COURSE_DECK_RE.search(str(summary.get(field) or ""))
+                    if not m:
+                        continue
+                    colours = set(m.group(1))
+                    for code in self._STARTER_DECK_GRID_INDEX:
+                        if set(code) == colours:
+                            return code
+                return ""
+        except Exception:
+            pass
+        return ""
 
     def last_match_id(self) -> str | None:
         """The match id most recently seen, even after its state was reset.

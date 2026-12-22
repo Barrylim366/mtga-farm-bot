@@ -1,6 +1,6 @@
 # Burning Lotus Bot
 
-Version **1.15.0** recovers from Arena's **Network Error** when a match cannot be started and restarts Arena if it keeps being refused, answers damage assignment for first-strike creatures, and no longer counts the opponent's mulligan as a stall of its own. Version **1.14.1** adds optional local **Data Logging** (matches and safety concedes) with an offline, filterable report, and no longer lets a match state the client stopped updating keep the bot believing it is in a game. Version 1.14.0 tracks each account's daily quests and wins for the Arena day and shows them in Current Session, adds a quest-target choice (**complete N per day** or **leave N open**) and **Skip To Next Account**, and rebuilds account switching around a verified Home screen, the Wizards Accounts login form and Arena's own post-logout reload. It also stops completing extra quests once the daily target is met, never starts a match on a deck whose change failed, and keeps the status line inside the window at small UI scales. Version **1.13.0** adds **Log In** to every account row in the Account Manager: it signs that account into Arena by hand, with the bot stopped, and marks the account that is signed in right now. It also no longer needs administrator rights to click Arena (the bot must run at the same Windows integrity level as Arena, and a wrong level is now reported instead of doing nothing), and sorting the table no longer overlaps the neighbouring header. Version 1.12.0 plays Reckless Raid, the Starter deck with the most removal, for creature-kill quests (Fatal Push, Tragic Slip), and no longer stalls on the Starter Deck Duel page after an event win. Version 1.11.0 added a configurable game-duration limit, conceding stuck matches after 30 seconds, activated abilities and Food sacrifice, single-pile choices, block recovery, automatic Reconnect and post-match survey handling, a 750-gold quest option, remembered Starter decks, a play-time limit, and stopping the bot with the mouse wheel.
+Version **1.16.0** adds an optional **Share my statistics** switch (off by default) that sends starter deck results to the website's winrate table and one report per bot session to the developers. Version **1.15.0** recovers from Arena's **Network Error** when a match cannot be started and restarts Arena if it keeps being refused, answers damage assignment for first-strike creatures, and no longer counts the opponent's mulligan as a stall of its own. Version **1.14.1** adds optional local **Data Logging** (matches and safety concedes) with an offline, filterable report, and no longer lets a match state the client stopped updating keep the bot believing it is in a game. Version 1.14.0 tracks each account's daily quests and wins for the Arena day and shows them in Current Session, adds a quest-target choice (**complete N per day** or **leave N open**) and **Skip To Next Account**, and rebuilds account switching around a verified Home screen, the Wizards Accounts login form and Arena's own post-logout reload. It also stops completing extra quests once the daily target is met, never starts a match on a deck whose change failed, and keeps the status line inside the window at small UI scales. Version **1.13.0** adds **Log In** to every account row in the Account Manager: it signs that account into Arena by hand, with the bot stopped, and marks the account that is signed in right now. It also no longer needs administrator rights to click Arena (the bot must run at the same Windows integrity level as Arena, and a wrong level is now reported instead of doing nothing), and sorting the table no longer overlaps the neighbouring header. Version 1.12.0 plays Reckless Raid, the Starter deck with the most removal, for creature-kill quests (Fatal Push, Tragic Slip), and no longer stalls on the Starter Deck Duel page after an event win. Version 1.11.0 added a configurable game-duration limit, conceding stuck matches after 30 seconds, activated abilities and Food sacrifice, single-pile choices, block recovery, automatic Reconnect and post-match survey handling, a 750-gold quest option, remembered Starter decks, a play-time limit, and stopping the bot with the mouse wheel.
 
 The **Session Stats** button in **Settings > Enhancements** opens the current
 session window.
@@ -715,6 +715,7 @@ The advisor (`forge_advisor/`) is adapted from
 - **Discord & Telegram Notifications (`notifications.py`)**: Non-blocking background dispatcher delivering live alerts for match results (victory/defeat with duration), rolling win-rate summaries every 10 games, completed daily quests, and account switches. Configurable in **Settings → Enhancements**.
 - **Starter Deck Duel Matcher (`AI/Utilities/StarterDeckMatcher.py`)**: Parses active daily quest color requirements and selects the optimal two-color Starter Deck to maximize quest progress, with optional JSON configuration override.
 - **Local Data Logging & Reports (`analytics/`)**: Optional, offline recording of two datasets plus an interactive HTML report. Off by default; see [Local Data Logging & Reports](#local-data-logging--reports).
+- **Statistics Sharing (`analytics/stats_share.py`, `analytics/session_upload.py`)**: One opt-in that sends wins and losses per starter deck (daily-changing ID) to the website's public Analytics page, and one full session report per bot session (fixed random install ID) to the password-protected admin analytics. Off by default; see [Sharing Statistics](#sharing-statistics-opt-in).
 - **Stale Match-State Guard (`Controller/MTGAController/Controller.py`)**: A match state read from a `Player.log` that has not grown for five minutes is treated as unknown, so a phantom in-game state can no longer stall rotation, match timeouts and the round-complete check, and cached Arena geometry older than fifteen minutes is never reused.
 
 ### Local Data Logging & Reports
@@ -783,6 +784,67 @@ A **Concedes** report contains no match rows, so it cannot know a win rate or a
 concede *rate*. Its KPI cards describe the events instead: count, days covered,
 events per day, how many had a target or choice prompt pending, average hand size,
 and the most common reason. Use **Both** to see the concede rate against matches.
+
+### Sharing Statistics (opt-in)
+
+The same window has a third switch: **Settings → Data Logging → Share my
+statistics**, off by default. It covers two uploads.
+
+#### Starter deck winrates
+
+The bot contributes its Starter Deck Duel results to the winrate table on the
+website's public Analytics page (`analytics/stats_share.py`).
+
+- **What is sent:** wins and losses per starter deck colour code (only the ten
+  codes `WU WG UB UG WR BG RG BR WB UR`), the UTC date, a random batch id and a
+  **daily ID**: SHA-256 of a random secret that never leaves this machine
+  (`runtime/analytics/stats_share_secret`) plus the UTC date, so it changes every
+  day. No account names, no cards, no concede data, no historic matches. A match
+  with an unknown or empty deck label, or result `unknown`, is not counted, and a
+  match id is never counted twice.
+  When the bot did not pick the deck itself, it takes the deck Arena has set
+  for the Starter Deck Duel event from `Player.log`.
+- **Its own flag:** `stats_sharing_enabled` in `calibration_config.json`. It
+  never falls back to the old `data_logging_enabled` flag; local logging alone
+  never sends anything.
+- **Batched:** results are summed per session into one report (sealed at the next
+  bot start, after two hours, or at midnight UTC) and kept in
+  `runtime/analytics/stats_outbox.json` until sent, so a crash loses nothing.
+- **Never in the way:** sending runs on its own background thread with a 10 s
+  timeout. Network errors retry with backoff (same batch id, so nothing is
+  counted twice); a `429` or `5xx` stops sending until the next UTC day; a batch
+  older than yesterday is dropped.
+- **Switching it off** deletes the unsent outbox immediately; a batch the sender
+  had already picked up is not sent either (a request already on its way may
+  still finish). If old unsent data cannot be deleted, sharing cannot be switched
+  back on until it can.
+
+#### Session reports
+
+The bot also sends one report per bot session to the website's admin analytics
+(`analytics/session_upload.py`), where the developers can open each session as
+the same report as the local **Both** export, or an overview of all users
+without the per-match and per-concede rows.
+
+- **What is sent:** the session's records from both local datasets (matches and
+  safety concedes) plus the report summary, a random session id, the session's
+  start and end, the bot version and an **install ID**: SHA-256 of the same local
+  secret, cut to 32 hex. The install ID stays the same, so sessions group per
+  install, but it is not an account name. Arena match ids are replaced by a hash
+  with the secret, so matches and concedes still join. No account names, screen
+  names, file paths or log lines.
+- **Records locally while on:** both datasets are written to
+  `runtime/analytics/` while sharing is on, even with local logging switched off.
+- **When:** the previous session is queued at every bot start
+  (`runtime/analytics/session_outbox.json`), and a running session is re-sent
+  every two hours; the server replaces the stored copy. Network errors, and
+  records that cannot be read at that moment, retry with backoff; a `429` or `5xx` pauses until the next UTC day; a queued session older
+  than seven days is dropped. A session too large for the server's 1 MB limit
+  drops its oldest concede snapshots first.
+- **Switching it off** deletes the queued session reports immediately, and no
+  further report is sent, including one already being prepared (a request already
+  on its way may still finish). Switching it on
+  opens a session at once, so the next match is included.
 
 ## Architecture
 

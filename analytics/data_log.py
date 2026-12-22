@@ -189,8 +189,19 @@ def is_enabled(dataset: str | None = None) -> bool:
     """
     flags = _flags()
     if dataset is None:
-        return any(flags.values())
-    return bool(flags.get(str(dataset), False))
+        on = any(flags.values())
+    else:
+        on = bool(flags.get(str(dataset), False))
+    if on:
+        return True
+    # Sharing statistics uploads the session's records (analytics/session_upload.py),
+    # so it records both datasets locally even with local logging off.
+    try:
+        from analytics import stats_share
+
+        return dataset in (None, *DATASETS) and stats_share.is_enabled()
+    except Exception:
+        return False
 
 
 def _note_error(exc: Exception) -> None:
@@ -892,11 +903,17 @@ def record_safety_concede(
 # --------------------------------------------------------------------------
 # Reading (used by the report generator)
 # --------------------------------------------------------------------------
-def read_jsonl(path: Path) -> list[dict]:
-    """Every well-formed record in the file; bad lines are skipped, not fatal."""
+def read_jsonl(path: Path, *, strict: bool = False) -> list[dict]:
+    """Every well-formed record in the file; bad lines are skipped, not fatal.
+
+    A missing file is an empty dataset. Any other read error returns what was
+    read so far, or is raised when ``strict`` is set, for callers that must not
+    mistake a failed read for "nothing recorded".
+    """
     records = []
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        # errors="replace": one torn character costs at most its line.
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 line = line.strip()
                 if not line:
@@ -910,13 +927,15 @@ def read_jsonl(path: Path) -> list[dict]:
     except FileNotFoundError:
         return []
     except OSError as exc:
+        if strict:
+            raise
         _note_error(exc)
     return records
 
 
-def read_matches() -> list[dict]:
-    return read_jsonl(matches_path())
+def read_matches(*, strict: bool = False) -> list[dict]:
+    return read_jsonl(matches_path(), strict=strict)
 
 
-def read_safety_concedes() -> list[dict]:
-    return read_jsonl(safety_path())
+def read_safety_concedes(*, strict: bool = False) -> list[dict]:
+    return read_jsonl(safety_path(), strict=strict)

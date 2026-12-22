@@ -2054,6 +2054,16 @@ class ConfigManager:
         return (self.get_data_logging_matches_enabled()
                 or self.get_data_logging_safety_enabled())
 
+    # Opt-in sharing of starter deck results with the website. Its own flag,
+    # off by default, with no fallback to the data logging flags above: local
+    # logging never sends anything, and sharing does not need local logging.
+    def get_stats_sharing_enabled(self) -> bool:
+        return self.config.get("stats_sharing_enabled") is True
+
+    def set_stats_sharing_enabled(self, enabled: bool) -> None:
+        self.config["stats_sharing_enabled"] = bool(enabled)
+        self._save_config()
+
     def set_forge_engine_enabled(self, enabled: bool) -> None:
         self.config["forge_engine_enabled"] = bool(enabled)
         self._save_config()
@@ -8506,13 +8516,15 @@ class DataLoggingWindow(_FireSubWindow):
     """
 
     _TITLE = "Data Logging"
-    _HEIGHT = 520
+    _HEIGHT = 690
 
     def _init_state(self) -> None:
         self._matches = tk.BooleanVar(
             value=bool(self._config_manager.get_data_logging_matches_enabled()))
         self._safety = tk.BooleanVar(
             value=bool(self._config_manager.get_data_logging_safety_enabled()))
+        self._sharing = tk.BooleanVar(
+            value=bool(self._config_manager.get_stats_sharing_enabled()))
         self._from = tk.StringVar(value="")
         self._to = tk.StringVar(value="")
         self._status = tk.StringVar(value="")
@@ -8549,7 +8561,27 @@ class DataLoggingWindow(_FireSubWindow):
                       "both battlefields and both stacks at that moment.", x=54)
         bottom = text(bottom + 8,
                       "Written to runtime/analytics/ as JSON lines, flushed immediately. "
-                      "Nothing leaves this machine.", x=28, fill=c["text_muted"])
+                      "Nothing leaves this machine unless Sharing below is on.",
+                      x=28, fill=c["text_muted"])
+        panel(top, bottom + 14)
+
+        # ---- opt-in: share starter deck results with the website ---------
+        top = bottom + 28
+        bottom = text(top + 12, "Sharing", font=("Segoe UI", 13, "bold"))
+        sharing_y = bottom + 10
+        self._create_toggle("dl_sharing", sharing_y, "Share my statistics",
+                            self._sharing, self._toggle_sharing)
+        bottom = text(sharing_y + 28,
+                      "Sends wins and losses per starter deck to burninglotusbot.com "
+                      "for its public winrate page (with an ID that changes daily), and "
+                      "one report per bot session to the developers: the same match and "
+                      "concede records as the \"Both\" report, including deck names, "
+                      "opponent cards and the board at each safety concede.", x=54)
+        bottom = text(bottom + 8,
+                      "Sessions carry a fixed random install ID. No account names, no "
+                      "Arena match IDs, no file paths. Records both datasets locally "
+                      "while on. Switch it off at any time; unsent data is then deleted.",
+                      x=28, fill=c["text_muted"])
         panel(top, bottom + 14)
 
         # ---- report: one export per dataset ------------------------------
@@ -8590,6 +8622,46 @@ class DataLoggingWindow(_FireSubWindow):
         self._safety.set(not self._safety.get())
         self._config_manager.set_data_logging_safety_enabled(self._safety.get())
         self._refresh_toggle("dl_safety")
+
+    def _toggle_sharing(self) -> None:
+        turned_on = not self._sharing.get()
+        # Still off here: removes anything an earlier switch-off could not
+        # delete. While that fails sharing stays off, or it would be sent.
+        if turned_on and not self._discard_unsent_statistics():
+            self._status.set("Sharing stays off: old unsent data could not be deleted. Try again.")
+            return
+        self._sharing.set(turned_on)
+        self._config_manager.set_stats_sharing_enabled(turned_on)
+        self._refresh_toggle("dl_sharing")
+        if turned_on:
+            try:
+                from analytics import session_upload
+
+                opened = session_upload.open_session()  # from this moment on
+            except Exception:
+                opened = False
+            self._status.set("" if opened else
+                             "Sharing is on, but no session could be opened yet. Retrying.")
+        elif self._discard_unsent_statistics():
+            self._status.set("")
+        else:
+            self._status.set("Sharing is off, but unsent data could not be deleted yet.")
+
+    @staticmethod
+    def _discard_unsent_statistics() -> bool:
+        """Delete both outboxes while the sharing flag is off. True when both are gone."""
+        from analytics import session_upload, stats_share
+
+        done = True
+        for uploader in (stats_share, session_upload):
+            # Separately: one locked file must not keep the other one alive.
+            try:
+                done = uploader.discard_if_off() and done
+            except Exception as exc:
+                done = False
+                stats_share._note(f"could not delete unsent data: {type(exc).__name__}: {exc}",
+                                  error=True)
+        return done
 
     def _export(self, dataset: str) -> None:
         from datetime import date as _date
