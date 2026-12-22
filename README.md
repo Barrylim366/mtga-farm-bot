@@ -241,7 +241,8 @@ for the bot, so a slow opponent mulligan no longer concedes a game before turn 1
 Damage assignment is answered in the first-strike damage step as well as the
 regular one. Before, only the regular step was recognised, so a first-strike or
 double-strike creature that had to split damage left the request open until the
-watchdog conceded.
+watchdog conceded. When both steps ask, each request gets its own handler, and the
+first-strike handler stops clicking as soon as its own step is over.
 
 Accepted partial progress, such as assigning another blocker or selecting another
 required target, restarts the countdown. Repeated clicks, duplicate requests,

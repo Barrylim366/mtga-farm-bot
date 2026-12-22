@@ -497,6 +497,103 @@ class WatchdogControllerIntegrationTest(unittest.TestCase):
         self.assertEqual(self.c._Controller__assign_damage_step, "Step_CombatDamage")
         self.assertFalse(self.c._Controller__assign_damage_followup)
 
+    def _leave_step(self):
+        self.c._Controller__clear_assign_damage_if_step_left()
+
+    def _regular_damage_request(self):
+        self.c._Controller__log_callback(self.c.patterns["assign_damage"], "{}")
+
+    def _assert_regular_handler_untouched(self, regular_timer):
+        regular_timer.cancel.assert_not_called()
+        self.assertIs(self.c._Controller__assign_damage_execution_thread, regular_timer)
+        self.assertTrue(self.c._Controller__assign_damage_in_progress)
+        self.assertEqual(self.c._Controller__assign_damage_step, "Step_CombatDamage")
+
+    def _new_timer_per_arm(self):
+        self.timer.side_effect = lambda *_, **__: Mock()
+
+    def test_replaced_first_strike_worker_leaves_the_regular_handler_alone(self):
+        # The state is cleared and re-armed for regular damage while the first
+        # strike worker sleeps between clicks. The old worker used to click Done
+        # again and cancel the new handler's timer on its way out.
+        self._new_timer_per_arm()
+        self._arm_assign_damage("Step_FirstStrikeDamage")
+        old = self.c._Controller__assign_damage_generation
+        self._done_button_moves_game_to("Step_CombatDamage")
+        timers = []
+
+        def sleep(_):
+            if not timers:
+                self._leave_step()
+                self._regular_damage_request()
+                timers.append(self.c._Controller__assign_damage_execution_thread)
+        with patch("Controller.MTGAController.Controller.time.sleep", side_effect=sleep):
+            self.c._Controller__run_assign_damage_done(old)
+        self.c._click_abs.assert_called_once()
+        self._assert_regular_handler_untouched(timers[0])
+
+    def test_cleared_first_strike_worker_does_not_click_regular_damage(self):
+        # Cleared, but the regular request has not arrived yet: no step is
+        # pinned, and the old worker must not adopt regular damage as its own.
+        self._arm_assign_damage("Step_FirstStrikeDamage")
+        self._done_button_moves_game_to("Step_CombatDamage")
+        with patch("Controller.MTGAController.Controller.time.sleep",
+                   side_effect=lambda _: self._leave_step()):
+            self.c._Controller__run_assign_damage_done()
+        self.c._click_abs.assert_called_once()
+        self.assertFalse(self.c._Controller__assign_damage_in_progress)
+
+    def test_worker_does_not_click_when_the_step_ends_during_the_image_search(self):
+        for found in (None, (960, 870)):
+            with self.subTest(template=found):
+                self._new_timer_per_arm()
+                self.c._Controller__clear_assign_damage_state("test")
+                self._arm_assign_damage("Step_FirstStrikeDamage")
+                old = self.c._Controller__assign_damage_generation
+                self._done_button_moves_game_to("Step_CombatDamage")
+
+                def search(*_, **__):
+                    self._set_step("Step_CombatDamage")
+                    self._leave_step()
+                    self._regular_damage_request()
+                    return found
+                self.c._locate_image_center = Mock(side_effect=search)
+                with patch("Controller.MTGAController.Controller.os.path.exists", return_value=True), \
+                     patch("Controller.MTGAController.Controller.time.sleep"):
+                    self.c._Controller__run_assign_damage_done(old)
+                self.c._locate_image_center.assert_called_once()
+                self.c._click_abs.assert_not_called()
+                self._assert_regular_handler_untouched(self.c._Controller__assign_damage_execution_thread)
+
+    def test_late_timer_of_a_replaced_worker_does_nothing(self):
+        # Timer.cancel() is too late once the timer has fired.
+        self._new_timer_per_arm()
+        self._arm_assign_damage("Step_FirstStrikeDamage")
+        old = self.c._Controller__assign_damage_generation
+        self._done_button_moves_game_to("Step_CombatEnd")
+        self._set_step("Step_CombatDamage")
+        self._leave_step()
+        self._regular_damage_request()
+        regular_timer = self.c._Controller__assign_damage_execution_thread
+        self.c._Controller__run_assign_damage_done(old)
+        self.c._click_abs.assert_not_called()
+        self._assert_regular_handler_untouched(regular_timer)
+
+    def test_parked_regular_request_survives_the_step_clear(self):
+        # The clear cancels a first strike worker that has not started, so
+        # nobody would be left to pick up the parked regular request.
+        self._new_timer_per_arm()
+        self._arm_assign_damage("Step_FirstStrikeDamage")
+        first_timer = self.c._Controller__assign_damage_execution_thread
+        self._set_step("Step_CombatDamage")
+        self._regular_damage_request()
+        self.assertTrue(self.c._Controller__assign_damage_followup)
+        self._leave_step()
+        first_timer.cancel.assert_called_once()
+        self.assertIsNot(self.c._Controller__assign_damage_execution_thread, first_timer)
+        self._assert_regular_handler_untouched(self.c._Controller__assign_damage_execution_thread)
+        self.assertFalse(self.c._Controller__assign_damage_followup)
+
     def test_same_step_duplicate_is_still_ignored(self):
         self._arm_assign_damage("Step_CombatDamage")
         arms = self.timer.call_count
