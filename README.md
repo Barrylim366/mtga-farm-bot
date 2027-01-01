@@ -818,6 +818,9 @@ website's public Analytics page (`analytics/stats_share.py`).
   had already picked up is not sent either (a request already on its way may
   still finish). If old unsent data cannot be deleted, sharing cannot be switched
   back on until it can.
+- **The switch shows what is saved:** it only moves once the setting has been
+  written to the config file. If that fails, it stays where it was and the window
+  says so. If no session can be opened while switching on, sharing goes back off.
 
 #### Session reports
 

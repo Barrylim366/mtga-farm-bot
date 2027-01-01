@@ -422,8 +422,58 @@ class SessionUploadTest(unittest.TestCase):
         window._discard_unsent_statistics = ui.DataLoggingWindow._discard_unsent_statistics
         with mock.patch.object(session_upload, "_save", side_effect=PermissionError("locked")):
             ui.DataLoggingWindow._toggle_sharing(window)
+        # Matches before a later retry would be lost, so sharing goes back off.
+        self.assertFalse(stats_share.is_enabled())
+        self.assertFalse(window._sharing.set.call_args.args[0])
+        self.assertFalse(session_upload.outbox_path().exists())
+        self.assertIn("stays off: no session", window._status.set.call_args.args[0])
+
+    def test_the_toggle_stays_on_when_a_failed_opt_in_cannot_be_reverted(self):
+        import ui
+
+        self.config(stats_sharing_enabled=False)
+        window = mock.Mock()
+        window._sharing.get.return_value = False
+
+        def save(value):
+            if not value:
+                raise PermissionError("locked")
+            self.config(stats_sharing_enabled=value)
+
+        window._config_manager.set_stats_sharing_enabled.side_effect = save
+        window._discard_unsent_statistics = ui.DataLoggingWindow._discard_unsent_statistics
+        with mock.patch.object(session_upload, "_save", side_effect=PermissionError("locked")):
+            ui.DataLoggingWindow._toggle_sharing(window)
         self.assertTrue(stats_share.is_enabled())
-        self.assertIn("no session could be opened", window._status.set.call_args.args[0])
+        window._sharing.set.assert_called_once_with(True)
+        self.assertIn("Sharing is on", window._status.set.call_args.args[0])
+
+    def test_the_toggle_does_not_move_when_the_setting_cannot_be_saved(self):
+        import ui
+
+        for was_on, message in ((True, "STILL ON"), (False, "stays off")):
+            with self.subTest(was_on=was_on):
+                self.config(stats_sharing_enabled=was_on)
+                window = mock.Mock()
+                window._sharing.get.return_value = was_on
+                window._config_manager.set_stats_sharing_enabled.side_effect = PermissionError("locked")
+                window._discard_unsent_statistics = ui.DataLoggingWindow._discard_unsent_statistics
+                ui.DataLoggingWindow._toggle_sharing(window)
+                window._sharing.set.assert_not_called()
+                self.assertEqual(stats_share.is_enabled(), was_on)
+                self.assertIn(message, window._status.set.call_args.args[0])
+
+    def test_a_failed_save_keeps_the_saved_sharing_value_in_memory(self):
+        import ui
+
+        manager = ui.ConfigManager.__new__(ui.ConfigManager)
+        for was_on in (True, False):
+            with self.subTest(was_on=was_on):
+                manager.config = {"stats_sharing_enabled": was_on}
+                with mock.patch.object(manager, "_save_config", side_effect=PermissionError("locked")):
+                    with self.assertRaises(PermissionError):
+                        manager.set_stats_sharing_enabled(not was_on)
+                self.assertEqual(manager.get_stats_sharing_enabled(), was_on)
 
     def test_switched_back_on_before_the_cleanup_keeps_the_new_session(self):
         self.config(stats_sharing_enabled=True)

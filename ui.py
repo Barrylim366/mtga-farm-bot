@@ -2061,8 +2061,14 @@ class ConfigManager:
         return self.config.get("stats_sharing_enabled") is True
 
     def set_stats_sharing_enabled(self, enabled: bool) -> None:
+        previous = self.get_stats_sharing_enabled()
         self.config["stats_sharing_enabled"] = bool(enabled)
-        self._save_config()
+        try:
+            self._save_config()
+        except Exception:
+            # The uploaders read the file: keep memory on what is still saved.
+            self.config["stats_sharing_enabled"] = previous
+            raise
 
     def set_forge_engine_enabled(self, enabled: bool) -> None:
         self.config["forge_engine_enabled"] = bool(enabled)
@@ -8630,9 +8636,26 @@ class DataLoggingWindow(_FireSubWindow):
         if turned_on and not self._discard_unsent_statistics():
             self._status.set("Sharing stays off: old unsent data could not be deleted. Try again.")
             return
-        self._sharing.set(turned_on)
-        self._config_manager.set_stats_sharing_enabled(turned_on)
-        self._refresh_toggle("dl_sharing")
+
+        def save(enabled: bool) -> bool:
+            # The uploaders read the saved file, so the switch only moves once
+            # the file has been written.
+            try:
+                self._config_manager.set_stats_sharing_enabled(enabled)
+            except Exception as exc:
+                from analytics import stats_share
+
+                stats_share._note(f"could not save the sharing switch: {type(exc).__name__}: {exc}",
+                                  error=True)
+                return False
+            self._sharing.set(enabled)
+            self._refresh_toggle("dl_sharing")
+            return True
+
+        if not save(turned_on):
+            self._status.set("Sharing stays off: the setting could not be saved. Try again." if turned_on
+                             else "Sharing is STILL ON: the setting could not be saved. Try again.")
+            return
         if turned_on:
             try:
                 from analytics import session_upload
@@ -8640,8 +8663,14 @@ class DataLoggingWindow(_FireSubWindow):
                 opened = session_upload.open_session()  # from this moment on
             except Exception:
                 opened = False
-            self._status.set("" if opened else
-                             "Sharing is on, but no session could be opened yet. Retrying.")
+            if opened:
+                self._status.set("")
+            elif save(False):
+                # Matches played before a later retry would lie outside every session.
+                self._discard_unsent_statistics()
+                self._status.set("Sharing stays off: no session could be opened. Try again.")
+            else:
+                self._status.set("Sharing is on, but no session could be opened yet. Retrying.")
         elif self._discard_unsent_statistics():
             self._status.set("")
         else:
