@@ -504,6 +504,14 @@ class ControllerTelemetryTest(unittest.TestCase):
         }
         self.assertEqual(self.c.current_deck_label(), "Deck.png")
 
+    def test_a_typed_historic_preference_drops_the_path(self):
+        # The Historic combobox is free text, so a typed path can get here.
+        self.c._game_mode = "historic"
+        self.c._starter_selected_deck = None
+        self.c._historic_selected_deck = {}
+        self.c._preferred_historic_deck = os.path.join(ROOT, "Accounts", "someone", "Deck.png")
+        self.assertEqual(self.c.current_deck_label(), "Deck.png")
+
     def test_an_unknown_seat_and_choice_state_are_safe(self):
         self.assertIsNone(self.c.local_seat_id())
         self.assertFalse(self.c.pending_choice_prompt())

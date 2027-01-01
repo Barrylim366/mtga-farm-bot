@@ -12125,7 +12125,7 @@ class Controller(BlockRecoveryMixin, AbilityActivationMixin, GroupRecoveryMixin,
                 if value:
                     return os.path.basename(str(value))
                 return os.path.basename(str(next(iter(self._historic_selected_deck.values()))))
-            return str(self._preferred_historic_deck or "")
+            return os.path.basename(str(self._preferred_historic_deck or ""))
         except Exception:
             return ""
 
